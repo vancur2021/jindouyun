@@ -1989,8 +1989,12 @@ def compute_node_composite_score(node: dict[str, Any]) -> int:
 
     is_active = bool(node.get("active"))
     probe_status = str(node.get("probe_status") or "not_checked").lower()
-    if is_active or probe_status == "available":
+    probed_at = float(node.get("probed_at", 0) or 0)
+    now_ts = time.time()
+    if is_active:
         status_score = 30
+    elif probe_status == "available":
+        status_score = 20 if (probed_at > 0 and now_ts - probed_at > 600) else 30
     elif probe_status == "unavailable":
         status_score = 0
     else:
@@ -2945,8 +2949,25 @@ def connect_node(node_id: str) -> str:
                         failed_node["probe_status"] = "unavailable"
                         failed_node["probe_message"] = preflight_message
                         failed_node["probed_at"] = time.time()
+                        mark_blacklisted(failed_node, f"预检失败: {preflight_message}")
                         write_json(NODES_FILE, sort_all_nodes(current_nodes))
-                raise RuntimeError(f"目标节点预检失败，已保留当前连接: {preflight_message}")
+
+                fallback_hint = ""
+                try:
+                    candidates = [
+                        n for n in current_nodes
+                        if n.get("id") != node_id
+                        and n.get("probe_status") == "available"
+                        and not n.get("active")
+                    ]
+                    candidates = apply_routing_filters(candidates, ui_cfg)
+                    if candidates:
+                        best_cand = candidates[0]
+                        fallback_hint = f"；建议尝试同组高分备选节点【{best_cand.get('id')}】"
+                except Exception:
+                    pass
+
+                raise RuntimeError(f"目标节点预检未通过，已保留当前连接: {preflight_message}{fallback_hint}")
 
         if not connection_attempt_is_current(token, cancel_event):
             raise ConnectionCancelled("连接操作已取消")
@@ -3148,6 +3169,8 @@ def maintain_valid_nodes(force: bool = False) -> str:
                 if cand["id"] not in seen_ids:
                     previous = current_by_id.get(str(cand["id"]))
                     if previous:
+                        prev_status = previous.get("probe_status")
+                        prev_probed = float(previous.get("probed_at", 0) or 0)
                         for key in [
                             "probe_status",
                             "probe_message",
@@ -3166,6 +3189,9 @@ def maintain_valid_nodes(force: bool = False) -> str:
                         ]:
                             if previous.get(key) not in (None, ""):
                                 cand[key] = previous.get(key)
+                        if prev_status == "available" and (time.time() - prev_probed > 600):
+                            cand["probe_status"] = "not_checked"
+                            cand["probe_message"] = "待复测（上次探测已超10分钟）"
                     merged.append(cand)
                     seen_ids.add(cand["id"])
                     
@@ -6016,8 +6042,11 @@ function nodePurityScore(n) {
 function nodeCompositeScore(n) {
   if (!n) return 0;
   let statusScore = 15;
-  if (n.active || n.probe_status === "available") {
+  const nowTs = Date.now() / 1000;
+  if (n.active) {
     statusScore = 30;
+  } else if (n.probe_status === "available") {
+    statusScore = (n.probed_at && nowTs - n.probed_at <= 600) ? 30 : 20;
   } else if (n.probe_status === "unavailable") {
     statusScore = 0;
   }
@@ -6310,8 +6339,12 @@ function render(){
       const isPending = Boolean(state.is_connecting && state.pending_node_id === n.id);
       const rowClass = isCurrentlyActive ? 'class="active-row"' : '';
       
-      const badgeClass = isCurrentlyActive ? 'available' : (isPending ? 'testing' : (n.probe_status || 'not_checked'));
-      const badgeText = isCurrentlyActive ? '<span class="badge-pulse"></span>已连接' : (isPending ? '<span class="badge-pulse"></span>切换中' : translateStatus(n.probe_status));
+      const nowSec = Date.now() / 1000;
+      const isStaleAvailable = n.probe_status === 'available' && n.probed_at && (nowSec - n.probed_at > 600);
+      const badgeClass = isCurrentlyActive ? 'available' : (isPending ? 'testing' : (isStaleAvailable ? 'not_checked' : (n.probe_status || 'not_checked')));
+      let badgeLabel = translateStatus(n.probe_status);
+      if (isStaleAvailable) badgeLabel = '待复测';
+      const badgeText = isCurrentlyActive ? '<span class="badge-pulse"></span>已连接' : (isPending ? '<span class="badge-pulse"></span>切换中' : badgeLabel);
       const latencyText = nodeLatencyHtml(n);
       const displayLocation = n.location || translateCountry(n.country) || "-";
       const flag = countryFlag(n.geo_country_short || n.country_short);
@@ -6792,7 +6825,7 @@ async function connectNode(id){
       return;
     }
   } catch(e) {
-    alert("连接请求错误: " + (e.message || "未知错误"));
+    alert("切换提示: " + (e.message || "未知错误"));
     if (pollInterval) {
       clearInterval(pollInterval);
       pollInterval = null;

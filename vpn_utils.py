@@ -707,7 +707,7 @@ def diagnose_openvpn_failure(log_tail: list[str]) -> tuple[int, str]:
         return 2009, "[ERR_OVPN_TUN_NOT_AVAILABLE] 无法创建或访问虚拟网卡 (TUN 设备)。原因: ① 缺少 tun 内核模块；② 当前运行在容器(如 LXC/OpenVZ/Docker)中且宿主机未授予网卡创建权限/未启用 CAP_NET_ADMIN 权限；③ `/dev/net/tun` 文件权限不足；④ 未使用 root 用户运行。如果是 Docker，请添加 `--cap-add=NET_ADMIN` 和 `--device=/dev/net/tun` 参数重新运行。"
         
     if "auth_failed" in joined_log or "authentication failed" in joined_log:
-        return 2005, "[ERR_OVPN_AUTH_FAILED] OpenVPN 身份验证失败。原因: 节点配置的用户名密码不正确，或者该免费节点已失效/限制连接。"
+        return 2005, "[ERR_OVPN_AUTH_FAILED] 节点拒绝连接 (AUTH_FAILED)。原因: 该免费志愿者节点当前连接数已满载，或该节点已暂停对外开放。"
         
     if "cannot resolve host address" in joined_log or "resolve: host name" in joined_log:
         return 2003, "[ERR_OVPN_DNS_RESOLVE] 节点服务器域名解析失败。原因: 本地 DNS 解析异常，或者节点域名已失效。"

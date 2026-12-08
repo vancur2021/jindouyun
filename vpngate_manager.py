@@ -3769,6 +3769,7 @@ INDEX_HTML = r"""<!doctype html>
       --input-bg: rgba(255, 255, 255, 0.04);
       --input-border: rgba(255, 255, 255, 0.12);
       --input-focus-ring: rgba(99, 102, 241, 0.25);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
       --shadow-card: 0 8px 30px -4px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.4);
       --shadow-dropdown: 0 16px 40px rgba(0, 0, 0, 0.65), 0 4px 12px rgba(0, 0, 0, 0.4);
       --shadow-modal: 0 28px 56px rgba(0, 0, 0, 0.8), 0 10px 24px rgba(0, 0, 0, 0.5);
@@ -3787,9 +3788,15 @@ INDEX_HTML = r"""<!doctype html>
       --bg-page: #f5f5f7;
       --bg-surface: #ffffff;
       --bg-surface-hover: #f1f3f7;
-      --bg-surface-subtle: #f8fafc;
+      --bg-surface-subtle: #ffffff;
       --bg-surface-active: #e2e8f0;
-      --border-color: rgba(0, 0, 0, 0.08);
+      --border-color: rgba(0, 0, 0, 0.14);
+      --border-color-hover: rgba(0, 0, 0, 0.28);
+      --border-subtle: rgba(0, 0, 0, 0.06);
+      --text-primary: #111827;
+      --text-secondary: #475569;
+      --text-tertiary: #9ca3af;
+      --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.06);
       --border-color-hover: rgba(79, 70, 229, 0.35);
       --border-subtle: rgba(0, 0, 0, 0.04);
       --text-primary: #1d1d1f;
@@ -3960,6 +3967,45 @@ INDEX_HTML = r"""<!doctype html>
       background: rgba(34, 211, 238, 0.12);
       border-color: rgba(34, 211, 238, 0.4);
       color: #22d3ee;
+    }
+
+    .btn-header {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 36px;
+      padding: 0 14px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 10px;
+      border: 1px solid var(--border-color);
+      background: var(--bg-surface-subtle);
+      color: var(--text-primary) !important;
+      cursor: pointer;
+      text-decoration: none;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+      letter-spacing: -0.01em;
+      user-select: none;
+      white-space: nowrap;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .btn-header:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-color-hover);
+      color: var(--text-primary) !important;
+      transform: translateY(-1px);
+    }
+
+    .btn-header:active {
+      transform: scale(0.98);
+    }
+
+    .btn-header svg {
+      color: var(--text-primary);
+      flex-shrink: 0;
     }
 
     .btn-primary {
@@ -4198,20 +4244,21 @@ INDEX_HTML = r"""<!doctype html>
 
     .country-filter-button {
       height: 38px;
-      background: var(--input-bg);
-      border: 1px solid var(--input-border);
+      background: var(--bg-surface-subtle);
+      border: 1px solid var(--border-color);
       border-radius: 10px;
       padding: 0 12px;
-      color: var(--text-primary);
+      color: var(--text-primary) !important;
       font-family: inherit;
       font-size: 13px;
-      font-weight: 500;
+      font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       gap: 8px;
       transition: all 0.2s ease;
       user-select: none;
+      box-shadow: var(--shadow-sm);
     }
 
     .country-filter-button:hover,
@@ -4501,14 +4548,15 @@ INDEX_HTML = r"""<!doctype html>
     }
 
     .test-btn {
-      height: 30px;
-      padding: 0 10px;
+      height: 32px;
+      padding: 0 12px;
       font-size: 12px;
       border-radius: 8px;
       background: var(--bg-surface-subtle);
       border: 1px solid var(--border-color);
-      color: var(--text-primary);
+      color: var(--text-primary) !important;
       font-weight: 600;
+      box-shadow: var(--shadow-sm);
     }
 
     .test-btn:hover:not(:disabled) {
@@ -4845,7 +4893,7 @@ INDEX_HTML = r"""<!doctype html>
   <div class="btn-group">
 
     <div class="dropdown">
-      <button id="github_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="github_dropdown" style="background: var(--bg-surface-subtle); border: 1px solid var(--border-color); color: var(--text-primary);">
+      <button id="github_btn" class="btn-header" type="button" aria-expanded="false" aria-controls="github_dropdown">
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
         <span id="github_version_label">V1.0.3 筋斗云版</span>
         <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
@@ -4864,20 +4912,12 @@ INDEX_HTML = r"""<!doctype html>
         <div id="update_check_status" class="update-check-status" role="status" aria-live="polite">点击“检测更新”查询 GitHub 最新正式版。</div>
       </div>
     </div>
-    <a href="https://www.youtube.com/@bajiedainikeji" target="_blank" rel="noopener noreferrer" class="btn-telegram">
-      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8.051 1.999h.089c.822.003 4.987.033 6.11.335a2.01 2.01 0 0 1 1.415 1.42c.101.38.172.883.22 1.402l.01.104.022.26.008.104c.065.914.073 1.77.074 1.957v.075c-.001.194-.01 1.108-.082 2.06l-.008.105-.009.104c-.05.572-.124 1.14-.235 1.558a2.007 2.007 0 0 1-1.415 1.42c-1.16.312-5.569.334-6.18.335h-.142c-.309 0-1.587-.006-2.927-.052l-.17-.006-.087-.004-.171-.007-.171-.007c-1.11-.049-2.167-.128-2.654-.26a2.007 2.007 0 0 1-1.415-1.419c-.111-.417-.185-.986-.235-1.558L.09 9.82l-.008-.104A31.4 31.4 0 0 1 0 7.68v-.123c.002-.215.01-.958.064-1.778l.007-.103.003-.052.008-.104.022-.26.01-.104c.048-.519.119-1.023.22-1.402a2.007 2.007 0 0 1 1.415-1.42c.487-.13 1.544-.21 2.654-.26l.171-.007.172-.006.086-.003.171-.007A99.788 99.788 0 0 1 7.858 2h.193zM6.4 5.209v4.818l4.157-2.408L6.4 5.209z"/></svg>
-      YouTube 频道
-    </a>
-    <a href="https://t.me/bajiewankeji" target="_blank" rel="noopener noreferrer" class="btn-tg-group">
-      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 24 24" style="vertical-align: middle; margin-right: 4px;"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-      TG 交流群
-    </a>
     <button id="refresh" class="btn-primary" style="background: var(--success-gradient);">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" /></svg>
       更新节点
     </button>
     <div class="dropdown">
-      <button id="theme_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="theme_dropdown" title="外观主题切换" style="background: var(--bg-surface-subtle); border: 1px solid var(--border-color); color: var(--text-primary);">
+      <button id="theme_btn" class="btn-header" type="button" aria-expanded="false" aria-controls="theme_dropdown" title="外观主题切换">
         <span id="theme_icon" style="display:inline-flex; align-items:center;">
           <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
         </span>
@@ -4903,7 +4943,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="dropdown">
-      <button id="admin_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="admin_dropdown" style="background: var(--bg-surface-subtle); border: 1px solid var(--border-color); color: var(--text-primary);">
+      <button id="admin_btn" class="btn-header" type="button" aria-expanded="false" aria-controls="admin_dropdown">
         <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
         管理员
         <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
@@ -5354,11 +5394,11 @@ INDEX_HTML = r"""<!doctype html>
 
       <div style="display: flex; justify-content: space-between; align-items: center;">
         <div style="display: flex; gap: 8px;">
-          <button type="button" onclick="copyLogContent()" class="btn-primary" style="height: 38px; padding: 0 16px; background: rgba(255,255,255,0.05); color: var(--text-primary); border: 1px solid var(--border-color);">
+          <button type="button" onclick="copyLogContent()" class="btn-header" style="height: 36px; padding: 0 16px;">
             <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px; margin-right: 4px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" /></svg>
             一键复制
           </button>
-          <button type="button" onclick="exportLogContent()" class="btn-primary" style="height: 38px; padding: 0 16px; background: rgba(255,255,255,0.05); color: var(--text-primary); border: 1px solid var(--border-color);">
+          <button type="button" onclick="exportLogContent()" class="btn-header" style="height: 36px; padding: 0 16px;">
             <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px; margin-right: 4px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
             导出日志
           </button>

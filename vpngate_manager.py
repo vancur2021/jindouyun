@@ -1983,22 +1983,113 @@ def connection_ready_for_ui(state: dict[str, Any] | None = None) -> bool:
         and not current.get("is_connecting")
     )
 
+def compute_node_composite_score(node: dict[str, Any]) -> int:
+    if not node:
+        return 0
+
+    is_active = bool(node.get("active"))
+    probe_status = str(node.get("probe_status") or "not_checked").lower()
+    if is_active or probe_status == "available":
+        status_score = 30
+    elif probe_status == "unavailable":
+        status_score = 0
+    else:
+        status_score = 15
+
+    lat = parse_int(node.get("latency_ms")) or parse_int(node.get("ping")) or 0
+    if status_score > 0 and lat > 0:
+        if lat <= 30:
+            latency_score = 25
+        elif lat <= 60:
+            latency_score = 22
+        elif lat <= 100:
+            latency_score = 18
+        elif lat <= 150:
+            latency_score = 14
+        elif lat <= 250:
+            latency_score = 9
+        else:
+            latency_score = 4
+    elif status_score == 0:
+        latency_score = 0
+    else:
+        latency_score = 2
+
+    purity_obj = node.get("purity")
+    purity_score_val = None
+    if isinstance(purity_obj, dict):
+        p_val = purity_obj.get("score")
+        if isinstance(p_val, (int, float)):
+            purity_score_val = int(p_val)
+    if purity_score_val is None:
+        ip = str(node.get("ip") or node.get("remote_host") or "")
+        if ip:
+            cache = load_purity_cache()
+            cached_entry = cache.get(ip)
+            if isinstance(cached_entry, dict):
+                c_val = cached_entry.get("score")
+                if isinstance(c_val, (int, float)):
+                    purity_score_val = int(c_val)
+
+    if purity_score_val is not None:
+        purity_score = max(0, min(25, round(purity_score_val * 0.25)))
+    else:
+        purity_score = 15
+
+    uptime_ms = parse_int(node.get("uptime_ms")) or 0
+    if uptime_ms >= 7 * 24 * 3600 * 1000:
+        uptime_score = 10
+    elif uptime_ms >= 24 * 3600 * 1000:
+        uptime_score = 8
+    elif uptime_ms >= 6 * 3600 * 1000:
+        uptime_score = 5
+    elif uptime_ms > 0:
+        uptime_score = 3
+    else:
+        uptime_score = 1
+
+    ip_type = str(node.get("ip_type") or "").lower()
+    if ip_type in ("residential", "mobile"):
+        type_score = 10
+    elif ip_type == "hosting":
+        type_score = 6
+    else:
+        type_score = 5
+
+    total = status_score + latency_score + purity_score + uptime_score + type_score
+    if probe_status == "unavailable" and not is_active:
+        total = min(25, total)
+
+    return max(0, min(100, total))
+
 def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for n in nodes:
+        n["composite_score"] = compute_node_composite_score(n)
+
     available_nodes = sorted(
         [n for n in nodes if n.get("probe_status") == "available" or n.get("active")],
         key=lambda n: (
-            0 if n.get("ip_type") in ("residential", "mobile") else 1,
+            0 if n.get("active") else 1,
+            -n.get("composite_score", 0),
             parse_int(n.get("latency_ms")) or 999999,
-            -parse_int(n.get("score"))
+            -parse_int(n.get("score")),
         )
     )
     untested_nodes = sorted(
         [n for n in nodes if n.get("probe_status") in ("not_checked", "testing") and not n.get("active")],
-        key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping")))
+        key=lambda n: (
+            -n.get("composite_score", 0),
+            -parse_int(n.get("score")),
+            parse_int(n.get("ping")),
+        )
     )
     unavailable_nodes = sorted(
         [n for n in nodes if n.get("probe_status") == "unavailable" and not n.get("active")],
-        key=lambda n: (-parse_int(n.get("score")), -float(n.get("probed_at", 0)))
+        key=lambda n: (
+            -n.get("composite_score", 0),
+            -parse_int(n.get("score")),
+            -float(n.get("probed_at", 0)),
+        )
     )
     return available_nodes + untested_nodes + unavailable_nodes
 
@@ -2612,12 +2703,20 @@ def sort_candidates_purity_first(candidates: list[dict[str, Any]]) -> list[dict[
     if dirty:
         save_purity_cache(cache)
 
+    for node in candidates:
+        if not node.get("purity"):
+            ip = str(node.get("ip") or "")
+            if ip in cache:
+                node["purity"] = cache[ip]
+        node["composite_score"] = compute_node_composite_score(node)
+
     def sort_key(node: dict[str, Any]) -> tuple[int, int, int, int, int]:
         score = cached_score(node)
         latency = parse_int(node.get("latency_ms")) or 999999
         bucket = uptime_bucket(node)
+        c_score = node.get("composite_score", 0)
         if score is None:
-            return (1, 0, bucket, latency, 0)
+            return (1, -c_score, bucket, latency, 0)
         return (0, -score, bucket, latency, -parse_int(node.get("score")))
 
     return sorted(candidates, key=sort_key)
@@ -4521,6 +4620,74 @@ INDEX_HTML = r"""<!doctype html>
       border-color: var(--primary-border);
     }
 
+    .badge-composite {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      letter-spacing: -0.01em;
+      border: 1px solid transparent;
+    }
+
+    .composite-excellent {
+      background: rgba(16, 185, 129, 0.12);
+      color: #059669;
+      border-color: rgba(16, 185, 129, 0.25);
+    }
+    [data-theme="dark"] .composite-excellent {
+      background: rgba(16, 185, 129, 0.18);
+      color: #34d399;
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+
+    .composite-good {
+      background: rgba(79, 70, 229, 0.1);
+      color: #4f46e5;
+      border-color: rgba(79, 70, 229, 0.22);
+    }
+    [data-theme="dark"] .composite-good {
+      background: rgba(99, 102, 241, 0.18);
+      color: #a5b4fc;
+      border-color: rgba(99, 102, 241, 0.35);
+    }
+
+    .composite-normal {
+      background: rgba(100, 116, 139, 0.1);
+      color: #475569;
+      border-color: rgba(100, 116, 139, 0.2);
+    }
+    [data-theme="dark"] .composite-normal {
+      background: rgba(148, 163, 184, 0.14);
+      color: #cbd5e1;
+      border-color: rgba(148, 163, 184, 0.25);
+    }
+
+    .composite-fair {
+      background: rgba(245, 158, 11, 0.1);
+      color: #d97706;
+      border-color: rgba(245, 158, 11, 0.22);
+    }
+    [data-theme="dark"] .composite-fair {
+      background: rgba(245, 158, 11, 0.15);
+      color: #fbbf24;
+      border-color: rgba(245, 158, 11, 0.3);
+    }
+
+    .composite-poor {
+      background: rgba(244, 63, 94, 0.08);
+      color: #e11d48;
+      border-color: rgba(244, 63, 94, 0.2);
+    }
+    [data-theme="dark"] .composite-poor {
+      background: rgba(244, 63, 94, 0.15);
+      color: #fb7185;
+      border-color: rgba(244, 63, 94, 0.25);
+    }
+
     .table-actions {
       display: flex;
       align-items: center;
@@ -5047,6 +5214,12 @@ INDEX_HTML = r"""<!doctype html>
       <option value="residential">住宅IP</option>
       <option value="hosting">机房IP</option>
     </select>
+    <select id="sort_filter">
+      <option value="composite">综合评分最优</option>
+      <option value="latency">网络延迟最低</option>
+      <option value="purity">IP纯净度最高</option>
+      <option value="uptime">连续在线最久</option>
+    </select>
     <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestCurrentPage()" style="height: 42px;">批量检测本页</button>
     <span id="batch_test_status" style="font-size: 13px; color: var(--text-secondary); align-self: center;"></span>
     <button id="btn_batch_purity" class="toolbar-btn" type="button" onclick="batchPurityCurrentPage()" style="height: 42px; gap: 6px;">
@@ -5095,15 +5268,16 @@ INDEX_HTML = r"""<!doctype html>
       <table>
         <thead>
           <tr>
-            <th style="width: 90px;">状态</th>
-            <th style="width: 220px;">IP 地址 : 端口</th>
+            <th style="width: 85px;">状态</th>
+            <th style="width: 200px;">IP 地址 : 端口</th>
+            <th style="width: 100px;">综合评分</th>
             <th style="width: 125px;">延迟</th>
             <th>物理位置</th>
             <th>运营主体 / ISP</th>
-            <th style="width: 110px;">纯净度</th>
-            <th style="width: 90px;" title="节点连续在线时长（VPNGate 上报），越久越稳">存活</th>
-            <th style="width: 110px;">IP 类型</th>
-            <th style="width: 230px;">操作</th>
+            <th style="width: 105px;">纯净度</th>
+            <th style="width: 85px;" title="节点连续在线时长（VPNGate 上报），越久越稳">存活</th>
+            <th style="width: 100px;">IP 类型</th>
+            <th style="width: 220px;">操作</th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>
@@ -5839,27 +6013,122 @@ function nodePurityScore(n) {
   return Number.isFinite(s) ? s : null;
 }
 
+function nodeCompositeScore(n) {
+  if (!n) return 0;
+  let statusScore = 15;
+  if (n.active || n.probe_status === "available") {
+    statusScore = 30;
+  } else if (n.probe_status === "unavailable") {
+    statusScore = 0;
+  }
+
+  let latencyScore = 2;
+  const lat = parseInt(n.latency_ms || n.ping || 0, 10);
+  if (statusScore > 0 && lat > 0) {
+    if (lat <= 30) latencyScore = 25;
+    else if (lat <= 60) latencyScore = 22;
+    else if (lat <= 100) latencyScore = 18;
+    else if (lat <= 150) latencyScore = 14;
+    else if (lat <= 250) latencyScore = 9;
+    else latencyScore = 4;
+  } else if (statusScore === 0) {
+    latencyScore = 0;
+  }
+
+  let purityScore = 15;
+  const p = nodePurityScore(n);
+  if (p !== null) {
+    purityScore = Math.max(0, Math.min(25, Math.round(p * 0.25)));
+  }
+
+  let uptimeScore = 1;
+  const uptime = parseInt(n.uptime_ms || 0, 10);
+  if (uptime >= 7 * 24 * 3600 * 1000) uptimeScore = 10;
+  else if (uptime >= 24 * 3600 * 1000) uptimeScore = 8;
+  else if (uptime >= 6 * 3600 * 1000) uptimeScore = 5;
+  else if (uptime > 0) uptimeScore = 3;
+
+  let typeScore = 5;
+  if (n.ip_type === "residential" || n.ip_type === "mobile") typeScore = 10;
+  else if (n.ip_type === "hosting") typeScore = 6;
+
+  let total = statusScore + latencyScore + purityScore + uptimeScore + typeScore;
+  if (n.probe_status === "unavailable" && !n.active) {
+    total = Math.min(25, total);
+  }
+  return Math.max(0, Math.min(100, total));
+}
+
+function compositeScoreBadgeHtml(n) {
+  if (!n) return '<td>-</td>';
+  const score = Number.isFinite(n.composite_score) ? n.composite_score : nodeCompositeScore(n);
+  let cls = 'composite-normal';
+  let label = '良好';
+  if (n.probe_status === 'unavailable' && !n.active) {
+    cls = 'composite-poor';
+    label = '失效';
+  } else if (score >= 90) {
+    cls = 'composite-excellent';
+    label = '极优';
+  } else if (score >= 80) {
+    cls = 'composite-good';
+    label = '优质';
+  } else if (score >= 65) {
+    cls = 'composite-normal';
+    label = '良好';
+  } else if (score >= 45) {
+    cls = 'composite-fair';
+    label = '一般';
+  } else {
+    cls = 'composite-poor';
+    label = '较差';
+  }
+  const tip = `综合评分 ${score} 分（由连通可用性、延迟、纯净度、稳定存活期与网络类型多维加权计算）`;
+  return `<td style="white-space: nowrap;"><span class="badge-composite ${cls}" title="${esc(tip)}"><strong>${score}</strong> <span style="font-size: 10px; opacity: 0.85;">${label}</span></span></td>`;
+}
+
 function stableSortNodes() {
+  const sortMode = $("sort_filter") ? $("sort_filter").value : "composite";
+
   nodes.sort((a, b) => {
     if (!a || !b) return 0;
+    if (a.active && !b.active) return -1;
+    if (!a.active && b.active) return 1;
+
+    function statusTier(n) {
+      if (n.probe_status === "available" || n.active) return 0;
+      if (n.probe_status === "not_checked" || n.probe_status === "testing") return 1;
+      return 2;
+    }
+    const aTier = statusTier(a);
+    const bTier = statusTier(b);
+    if (aTier !== bTier) return aTier - bTier;
+
+    const aLat = parseInt(a.latency_ms || a.ping || 999999, 10) || 999999;
+    const bLat = parseInt(b.latency_ms || b.ping || 999999, 10) || 999999;
     const aPurity = nodePurityScore(a);
     const bPurity = nodePurityScore(b);
-    if (aPurity !== null && bPurity !== null && bPurity !== aPurity) {
-      return bPurity - aPurity;
+
+    if (sortMode === "latency") {
+      if (aLat !== bLat) return aLat - bLat;
+    } else if (sortMode === "purity") {
+      if (aPurity !== null && bPurity !== null && bPurity !== aPurity) return bPurity - aPurity;
+      if (aPurity !== null && bPurity === null) return -1;
+      if (aPurity === null && bPurity !== null) return 1;
+    } else if (sortMode === "uptime") {
+      const aUp = Number(a.uptime_ms) || 0;
+      const bUp = Number(b.uptime_ms) || 0;
+      if (bUp !== aUp) return bUp - aUp;
     }
-    if (aPurity !== null && bPurity === null) return -1;
-    if (aPurity === null && bPurity !== null) return 1;
-    // Equal purity: longer-lived node first (less likely to drop mid-session).
-    const aUptime = Number(a.uptime_ms) || 0;
-    const bUptime = Number(b.uptime_ms) || 0;
-    if (bUptime !== aUptime) {
-      return bUptime - aUptime;
-    }
-    const aScore = a.score || 0;
-    const bScore = b.score || 0;
+
+    const aScore = Number.isFinite(a.composite_score) ? a.composite_score : nodeCompositeScore(a);
+    const bScore = Number.isFinite(b.composite_score) ? b.composite_score : nodeCompositeScore(b);
     if (bScore !== aScore) {
       return bScore - aScore;
     }
+
+    if (aLat !== bLat) return aLat - bLat;
+
     const aId = a.id || "";
     const bId = b.id || "";
     return aId.localeCompare(bId);
@@ -6033,7 +6302,7 @@ function render(){
   // Render table rows
   let rowsHtml = "";
   if (currentPageNodes.length === 0) {
-    rowsHtml = `<tr><td colspan="9" style="text-align: center; color: var(--text-secondary); padding: 40px 0;">未找到符合过滤条件的备选节点。</td></tr>`;
+    rowsHtml = `<tr><td colspan="10" style="text-align: center; color: var(--text-secondary); padding: 40px 0;">未找到符合过滤条件的备选节点。</td></tr>`;
   } else {
     rowsHtml = currentPageNodes.map(n=>{
       if (!n) return '';
@@ -6072,7 +6341,8 @@ function render(){
 
       return `<tr ${rowClass}>
         <td><span class="badge ${badgeClass}">${badgeText}</span></td>
-        <td class="mono" style="white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.ip||n.remote_host)}:${n.remote_port||""}">${esc(n.ip||n.remote_host)}:${n.remote_port||""}</td>
+        <td class="mono" style="white-space: nowrap; max-width: 200px; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.ip||n.remote_host)}:${n.remote_port||""}">${esc(n.ip||n.remote_host)}:${n.remote_port||""}</td>
+        ${compositeScoreBadgeHtml(n)}
         <td style="white-space: nowrap;">${latencyText}</td>
         <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(locationTitle)}">${flag ? `<span aria-hidden="true">${esc(flag)}</span> ` : ""}${esc(displayLocation)}</td>
         <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.owner||n.as_name||"-")}">${esc(n.owner||n.as_name||"-")}</td>
@@ -6591,6 +6861,7 @@ document.addEventListener("keydown", event => {
 });
 $("ip_type_filter").onchange=()=>{ currentPage = 1; render(); };
 $("status_filter").onchange=()=>{ currentPage = 1; render(); };
+if ($("sort_filter")) $("sort_filter").onchange=()=>{ currentPage = 1; stableSortNodes(); render(); };
 
 $("refresh").onclick=async()=>{
   refreshButtonBusy("正在启动更新...");

@@ -748,7 +748,7 @@ class ManagerLogicTests(unittest.TestCase):
 
     def test_node_table_contains_latency_country_panel_and_test_action(self) -> None:
         self.assertIn('<th style="width: 125px;">延迟</th>', manager.INDEX_HTML)
-        self.assertIn('colspan="9"', manager.INDEX_HTML)
+        self.assertIn('colspan="10"', manager.INDEX_HTML)
         self.assertIn('class="country-option-input"', manager.INDEX_HTML)
         self.assertIn('${testBtn}', manager.INDEX_HTML)
 
@@ -1556,6 +1556,37 @@ class ProbeBudgetTests(unittest.TestCase):
         manager.stop_active_openvpn()
         self.assertFalse(manager.active_openvpn_running())
         self.assertEqual("", manager.active_openvpn_node_id)
+
+    def test_composite_node_scoring_and_ranking(self) -> None:
+        self.assertIn('id="sort_filter"', manager.INDEX_HTML)
+        self.assertIn('class="badge-composite', manager.INDEX_HTML)
+        self.assertIn('function nodeCompositeScore', manager.INDEX_HTML)
+        self.assertIn('function compositeScoreBadgeHtml', manager.INDEX_HTML)
+
+        # Test compute_node_composite_score algorithm
+        n_avail = {
+            "probe_status": "available",
+            "latency_ms": 20,
+            "purity": {"score": 100},
+            "uptime_ms": 10 * 86400 * 1000,
+            "ip_type": "residential",
+        }
+        score_avail = manager.compute_node_composite_score(n_avail)
+        self.assertEqual(100, score_avail)
+
+        n_unavail = {
+            "probe_status": "unavailable",
+            "latency_ms": 0,
+            "purity": {"score": 100},
+            "uptime_ms": 10 * 86400 * 1000,
+            "ip_type": "residential",
+        }
+        score_unavail = manager.compute_node_composite_score(n_unavail)
+        self.assertLessEqual(score_unavail, 25)
+
+        # Test sort_all_nodes ranks high-score nodes ahead
+        sorted_nodes = manager.sort_all_nodes([n_unavail, n_avail])
+        self.assertEqual(n_avail["latency_ms"], sorted_nodes[0]["latency_ms"])
 
 if __name__ == "__main__":
     unittest.main()

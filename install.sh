@@ -46,16 +46,23 @@ echo -e "${BLUE}==========================================================${PLAI
 echo -e "${BLUE}        欢迎使用 筋斗云 JindouYun 一键源码部署与管理脚本${PLAIN}"
 echo -e "${BLUE}==========================================================${PLAIN}"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # 3. Configure GitHub Repository URL
-# Default to this project repository (cncabc-sketch/jindouyun)
-DEFAULT_USER="cncabc-sketch"
+DEFAULT_USER="vancur2021"
 DEFAULT_REPO="jindouyun"
+
+# If running inside a git repository, automatically detect origin
+DETECTED_ORIGIN=""
+if [ -z "$1" ] && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    DETECTED_ORIGIN=$(git -C "$SCRIPT_DIR" config --get remote.origin.url 2>/dev/null || true)
+fi
 
 # Allow custom repository override via command line arguments
 GITHUB_USER="${1:-${DEFAULT_USER}}"
 GITHUB_REPO="${2:-${DEFAULT_REPO}}"
 
-GITHUB_URL="https://github.com/${GITHUB_USER}/${GITHUB_REPO}.git"
+GITHUB_URL="${DETECTED_ORIGIN:-https://github.com/${GITHUB_USER}/${GITHUB_REPO}.git}"
 
 echo -e "\n${YELLOW}[1/4] 正在安装系统基础依赖...${PLAIN}"
 if [ "$PKG_MGR" = "apt-get" ]; then
@@ -94,6 +101,12 @@ DEPLOY_BRANCH="main"
 echo -e "\n${YELLOW}[2/4] 正在从 GitHub 部署源代码到 ${INSTALL_DIR} (目标分支: ${DEPLOY_BRANCH})...${PLAIN}"
 if [ -f "${INSTALL_DIR}/.local_dev" ]; then
     echo -e "${GREEN}检测到本地开发模式 (.local_dev)，跳过 git pull/reset 保持本地修改。${PLAIN}"
+elif [ "$SCRIPT_DIR" != "$INSTALL_DIR" ] && [ -f "$SCRIPT_DIR/vpngate_manager.py" ]; then
+    echo -e "${GREEN}  -> 检测到在源码目录 ($SCRIPT_DIR) 中直接执行，同步本地最新源码至 ${INSTALL_DIR} ...${PLAIN}"
+    mkdir -p "${INSTALL_DIR}"
+    cp -rf "$SCRIPT_DIR"/* "${INSTALL_DIR}/" 2>/dev/null || true
+    cp -rf "$SCRIPT_DIR"/.[!.]* "${INSTALL_DIR}/" 2>/dev/null || true
+    echo -e "${GREEN}  -> 本地源码同步至 ${INSTALL_DIR} 成功！${PLAIN}"
 else
     if [ -d "${INSTALL_DIR}" ]; then
         echo -e "  -> 目录 ${INSTALL_DIR} 已存在，正在更新并强制覆盖本地源码..."

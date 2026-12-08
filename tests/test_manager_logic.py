@@ -1485,5 +1485,62 @@ class ProbeBudgetTests(unittest.TestCase):
         self.assertEqual(0, budget.in_use())
 
 
+
+    def test_apple_theme_system_tokens_and_anti_flash(self) -> None:
+        # Anti-flash script in head
+        self.assertIn('data-theme', manager.LOGIN_HTML)
+        self.assertIn('data-theme', manager.INDEX_HTML)
+        self.assertIn('colorScheme', manager.LOGIN_HTML)
+        self.assertIn('colorScheme', manager.INDEX_HTML)
+        self.assertIn('localStorage.getItem("jdy_theme")', manager.LOGIN_HTML)
+        self.assertIn('localStorage.getItem("jdy_theme")', manager.INDEX_HTML)
+
+        # Light and dark tokens
+        self.assertIn('[data-theme="light"]', manager.LOGIN_HTML)
+        self.assertIn('[data-theme="dark"]', manager.LOGIN_HTML)
+        self.assertIn('[data-theme="light"]', manager.INDEX_HTML)
+        self.assertIn('[data-theme="dark"]', manager.INDEX_HTML)
+        self.assertIn('--bg-page: #f5f5f7;', manager.INDEX_HTML)
+        self.assertIn('--text-primary: #1d1d1f;', manager.INDEX_HTML)
+
+        # Cross-tab and system preference sync
+        self.assertIn('window.addEventListener("storage"', manager.LOGIN_HTML)
+        self.assertIn('window.addEventListener("storage"', manager.INDEX_HTML)
+        self.assertIn('prefers-color-scheme: dark', manager.LOGIN_HTML)
+        self.assertIn('prefers-color-scheme: dark', manager.INDEX_HTML)
+
+        # Theme controls
+        self.assertIn('id="theme_btn"', manager.INDEX_HTML)
+        self.assertIn('id="theme_dropdown"', manager.INDEX_HTML)
+        self.assertIn('class="theme-switch-bar"', manager.LOGIN_HTML)
+        self.assertIn('class="theme-switch-btn"', manager.LOGIN_HTML)
+        self.assertIn("function applyTheme", manager.LOGIN_HTML)
+        self.assertIn("function applyTheme", manager.INDEX_HTML)
+        self.assertIn("function setTheme", manager.LOGIN_HTML)
+        self.assertIn("function setTheme", manager.INDEX_HTML)
+        self.assertIn("themeBtn.onclick", manager.INDEX_HTML)
+        self.assertNotIn("themeDropdown.style.display = \"none\";\n    if (themeDropdown)", manager.INDEX_HTML)
+        self.assertIn('id="favorites_panel" style="display: none; background: var(--bg-surface);', manager.INDEX_HTML)
+
+    def test_login_javascript_is_valid(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("Node.js is not installed; JavaScript syntax check skipped")
+        scripts = re.findall(r"<script>(.*?)</script>", manager.LOGIN_HTML, re.DOTALL)
+        self.assertTrue(scripts)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as handle:
+            handle.write("\n".join(scripts))
+            script_path = handle.name
+        try:
+            result = subprocess.run(
+                ["node", "--check", script_path],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+        finally:
+            Path(script_path).unlink(missing_ok=True)
+
 if __name__ == "__main__":
     unittest.main()

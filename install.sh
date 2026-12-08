@@ -59,10 +59,17 @@ GITHUB_URL="https://github.com/${GITHUB_USER}/${GITHUB_REPO}.git"
 
 echo -e "\n${YELLOW}[1/4] 正在安装系统基础依赖...${PLAIN}"
 if [ "$PKG_MGR" = "apt-get" ]; then
+    # 自动预防与修复此前可能被中断的 dpkg 安装状态
+    dpkg --configure -a >/dev/null 2>&1 || true
     echo -e "  -> 正在运行 apt-get update 更新软件源清单..."
     apt-get update -q || true
     echo -e "  -> 正在运行 apt-get install 安装基础依赖包..."
-    apt-get install -y openvpn curl git ca-certificates iptables iproute2 psmisc python3
+    if ! apt-get install -y openvpn curl git ca-certificates iptables iproute2 psmisc python3; then
+        echo -e "  -> 检测到依赖安装被中断或存在损坏，自动修复 dpkg 状态并重试..."
+        dpkg --configure -a || true
+        apt-get install -f -y || true
+        apt-get install -y openvpn curl git ca-certificates iptables iproute2 psmisc python3
+    fi
 elif [ "$PKG_MGR" = "apk" ]; then
     echo -e "  -> 正在运行 apk update 更新软件源清单..."
     apk update || true

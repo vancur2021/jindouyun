@@ -1946,25 +1946,28 @@ def cleanup_policy_routing() -> None:
 def stop_active_openvpn() -> None:
     global active_openvpn_process, active_openvpn_node_id
     with lock:
-        cleanup_policy_routing()
+        proc = active_openvpn_process
+        active_openvpn_process = None
+        node_id = active_openvpn_node_id
+        active_openvpn_node_id = ""
         config_to_delete = None
-        if active_openvpn_node_id:
+        if node_id:
             nodes = read_nodes()
-            node = next((item for item in nodes if item.get("id") == active_openvpn_node_id), None)
+            node = next((item for item in nodes if item.get("id") == node_id), None)
             if node:
                 config_to_delete = node.get("config_file")
-                
-        stop_process(active_openvpn_process)
-        active_openvpn_process = None
-        active_openvpn_node_id = ""
-        
-        if config_to_delete:
-            try:
-                path = Path(config_to_delete)
-                if path.exists():
-                    path.unlink()
-            except Exception:
-                pass
+
+    cleanup_policy_routing()
+    if proc is not None:
+        stop_process(proc)
+
+    if config_to_delete:
+        try:
+            path = Path(config_to_delete)
+            if path.exists():
+                path.unlink()
+        except Exception:
+            pass
 
 def active_openvpn_running() -> bool:
     return active_openvpn_process is not None and active_openvpn_process.poll() is None
@@ -2710,12 +2713,12 @@ def auto_switch_node(attempt: int = 0) -> None:
         ]
         candidates = apply_routing_filters(candidates, ui_cfg)
 
-        candidates = sort_candidates_purity_first(candidates)
-        if candidates:
-            top_entry = load_purity_cache().get(str(candidates[0].get("ip") or ""))
-            top_score = top_entry.get("score") if isinstance(top_entry, dict) else None
-            print(f"[自动切换] 纯净度优先排序：候选 {len(candidates)} 个，首选 {candidates[0].get('id')}（纯净度 {top_score if top_score is not None else '未知'}，延迟 {candidates[0].get('latency_ms')} ms）", flush=True)
-        
+    candidates = sort_candidates_purity_first(candidates)
+    if candidates:
+        top_entry = load_purity_cache().get(str(candidates[0].get("ip") or ""))
+        top_score = top_entry.get("score") if isinstance(top_entry, dict) else None
+        print(f"[自动切换] 纯净度优先排序：候选 {len(candidates)} 个，首选 {candidates[0].get('id')}（纯净度 {top_score if top_score is not None else '未知'}，延迟 {candidates[0].get('latency_ms')} ms）", flush=True)
+
     if candidates:
         next_node = candidates[0]
         msg = f"当前连接已失效或代理连通性检测失败，正在自动切换至最佳备用节点: {next_node['id']}"
@@ -4808,46 +4811,75 @@ INDEX_HTML = r"""<!doctype html>
 
     .option-group {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-      gap: 10px;
-      margin-bottom: 16px;
-    }
-
-    .option-card {
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
       background: var(--bg-surface-subtle);
       border: 1px solid var(--border-color);
       border-radius: 12px;
-      padding: 12px;
+      padding: 4px;
+      margin-bottom: 12px;
+      box-sizing: border-box;
+    }
+
+    .option-card {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      padding: 8px 6px;
       cursor: pointer;
-      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+      text-align: center;
+      transition: all 0.18s cubic-bezier(0.16, 1, 0.3, 1);
       user-select: none;
-      position: relative;
-      text-align: left;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      min-width: 0;
     }
 
     .option-card:hover {
-      background: var(--bg-surface-hover);
-      border-color: var(--border-color-hover);
-      transform: translateY(-1px);
+      background: rgba(125, 125, 125, 0.08);
     }
 
     .option-card.active {
-      background: var(--primary-tint);
-      border-color: var(--primary-accent);
-      box-shadow: 0 0 0 1px var(--primary-accent), 0 2px 8px rgba(79, 70, 229, 0.15);
+      background: var(--bg-surface);
+      border-color: rgba(0, 0, 0, 0.08);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1), 0 1px 1px rgba(0, 0, 0, 0.06);
+    }
+
+    [data-theme="dark"] .option-card.active {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.16);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
     }
 
     .option-card-title {
       font-size: 13px;
       font-weight: 600;
       color: var(--text-primary);
-      margin-bottom: 4px;
+      white-space: nowrap;
+      letter-spacing: -0.01em;
+    }
+
+    .option-card.active .option-card-title {
+      color: var(--primary);
+      font-weight: 700;
+    }
+
+    [data-theme="dark"] .option-card.active .option-card-title {
+      color: #f5f5f7;
     }
 
     .option-card-desc {
       font-size: 11px;
+      color: var(--text-tertiary);
+      white-space: nowrap;
+      line-height: 1.2;
+    }
+
+    .option-card.active .option-card-desc {
       color: var(--text-secondary);
-      line-height: 1.35;
     }
 
     @media (max-width: 768px) {
@@ -5142,114 +5174,118 @@ INDEX_HTML = r"""<!doctype html>
 
   <!-- Network Modal (代理及网络设置，包括出站路由) -->
   <div id="network_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="network_modal_title" aria-hidden="true">
-    <div class="modal-content" tabindex="-1" style="max-width: 480px;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;">
-        <h3 id="network_modal_title" style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:20px; height:20px; color: var(--primary);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-          代理设置
+    <div class="modal-content" tabindex="-1" style="max-width: 520px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+        <h3 id="network_modal_title" style="margin: 0; font-size: 17px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:19px; height:19px; color: var(--primary);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
+          代理与出站策略
         </h3>
-        <button type="button" aria-label="关闭代理设置" onclick="closeNetworkModal()" style="background: transparent; border: none; padding: 4px; cursor: pointer; color: var(--text-secondary); width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 50%;" onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:18px; height:18px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+        <button type="button" aria-label="关闭代理设置" onclick="closeNetworkModal()" class="modal-close-btn">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
         </button>
       </div>
       
-      <div id="network_error" role="alert" style="color: var(--danger); font-size: 13px; margin-bottom: 16px; padding: 8px 12px; background: rgba(244,63,94,0.1); border: 1px solid rgba(244,63,94,0.2); border-radius: 6px; display: none;"></div>
-      <div id="network_success" role="status" aria-live="polite" style="color: var(--success); font-size: 13px; margin-bottom: 16px; padding: 8px 12px; background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.2); border-radius: 6px; display: none;"></div>
+      <div id="network_error" role="alert" style="color: var(--danger); font-size: 13px; margin-bottom: 14px; padding: 8px 12px; background: rgba(244,63,94,0.1); border: 1px solid rgba(244,63,94,0.2); border-radius: 8px; display: none;"></div>
+      <div id="network_success" role="status" aria-live="polite" style="color: var(--success); font-size: 13px; margin-bottom: 14px; padding: 8px 12px; background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.2); border-radius: 8px; display: none;"></div>
 
       <form id="network_form" onsubmit="saveNetwork(event)">
-        <div class="form-group" style="margin-bottom: 16px;">
-          <label class="form-label" for="net_proxy_port">HTTP/SOCKS5 代理出站端口</label>
-          <input type="number" id="net_proxy_port" class="input-field" required min="1024" max="65535" placeholder="7928">
-        </div>
-
-        <div class="form-group" style="margin-bottom: 16px;">
-          <label class="form-label" for="net_probe_concurrency">节点探测并发数</label>
-          <input type="number" id="net_probe_concurrency" class="input-field" required min="1" max="10" placeholder="3">
-          <div style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;">后台扫描节点池时同时进行的探测连接上限，超出的排队等待。内存小的机器（如 1G）建议保持 3 或更低，避免探测把机器压卡；正式连接与节点切换不受此限制。修改后即时生效，无需重启。</div>
-        </div>
-
-        <div class="form-group" style="margin-bottom: 16px;">
-          <label class="form-label">代理账号认证</label>
-          <div style="display: flex; gap: 12px;">
-            <input id="net_proxy_user" class="input-field" style="flex: 1; min-width: 0;" placeholder="代理账号（3-32位）" autocomplete="off" />
-            <input id="net_proxy_pass" type="password" class="input-field" style="flex: 1; min-width: 0;" placeholder="代理密码（留空保持不变）" autocomplete="new-password" />
+        <!-- 模块 1: 出站路由策略 -->
+        <div style="margin-bottom: 14px;">
+          <label class="form-label">出站路由模式</label>
+          <input type="hidden" id="net_routing_mode" value="auto">
+          <div class="option-group" id="routing_mode_group">
+            <button type="button" class="option-card active" data-value="auto" aria-pressed="true" onclick="setRoutingMode('auto')">
+              <div class="option-card-title">自动配置</div>
+              <div class="option-card-desc">全网最优切换</div>
+            </button>
+            <button type="button" class="option-card" data-value="fixed_region" aria-pressed="false" onclick="setRoutingMode('fixed_region')">
+              <div class="option-card-title">固定地区</div>
+              <div class="option-card-desc">限定特定国家</div>
+            </button>
+            <button type="button" class="option-card" data-value="fixed_ip" aria-pressed="false" onclick="setRoutingMode('fixed_ip')">
+              <div class="option-card-title">固定节点</div>
+              <div class="option-card-desc">单点锁定不换</div>
+            </button>
           </div>
-          <div style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;">留空保持不变；账号、密码或协议类型改动后服务会重启，重启后需重新登录面板。</div>
+
+          <div id="net_force_country_group" style="margin-bottom: 12px; display: none;">
+            <label class="form-label" for="net_force_country">锁定国家地区</label>
+            <select id="net_force_country" class="input-field" style="background: var(--input-bg); border: 1px solid var(--border-color); color: var(--text-primary); outline: none; cursor: pointer; width: 100%; height: 38px; border-radius: 8px; padding: 0 12px; font-size: 13px;">
+              <option value="">正在加载节点国家...</option>
+            </select>
+          </div>
+
+          <label class="form-label">出站 IP 类型过滤</label>
+          <input type="hidden" id="net_routing_ip_type" value="all">
+          <div class="option-group" id="routing_ip_type_group">
+            <button type="button" class="option-card active" data-value="all" aria-pressed="true" onclick="setRoutingIpType('all')">
+              <div class="option-card-title">全部 IP</div>
+              <div class="option-card-desc">机房 + 住宅</div>
+            </button>
+            <button type="button" class="option-card" data-value="residential" aria-pressed="false" onclick="setRoutingIpType('residential')">
+              <div class="option-card-title">住宅宽带</div>
+              <div class="option-card-desc">原生家庭 IP</div>
+            </button>
+            <button type="button" class="option-card" data-value="hosting" aria-pressed="false" onclick="setRoutingIpType('hosting')">
+              <div class="option-card-title">机房节点</div>
+              <div class="option-card-desc">数据中心 IP</div>
+            </button>
+          </div>
+
+          <div id="net_routing_warning" style="font-size: 12px; color: var(--text-secondary); line-height: 1.45; padding: 8px 12px; background: var(--bg-surface-subtle); border: 1px solid var(--border-color); border-radius: 8px;">
+            ℹ️ <strong>自动配置</strong>：全自动测试并选择最佳IP；当前连接正常时不随意变动 IP。
+          </div>
         </div>
 
-        <div class="form-group" style="margin-bottom: 16px;">
+        <!-- 模块 2: 代理参数与性能 -->
+        <div style="border-top: 1px solid var(--border-color); padding-top: 14px; margin-bottom: 14px;">
+          <div style="display: flex; gap: 12px; margin-bottom: 6px;">
+            <div style="flex: 1; min-width: 0;">
+              <label class="form-label" for="net_proxy_port">代理出站端口</label>
+              <input type="number" id="net_proxy_port" class="input-field" required min="1024" max="65535" placeholder="7928" style="height: 38px; font-size: 13px;">
+            </div>
+            <div style="flex: 1; min-width: 0;">
+              <label class="form-label" for="net_probe_concurrency">并发探测上限</label>
+              <input type="number" id="net_probe_concurrency" class="input-field" required min="1" max="10" placeholder="3" style="height: 38px; font-size: 13px;">
+            </div>
+          </div>
+          <div style="font-size: 11px; color: var(--text-tertiary); margin-bottom: 12px;">低配服务器（如 1G 内存）建议并发探测上限保持为 3 或更低</div>
+
           <label class="form-label">代理协议类型</label>
           <input type="hidden" id="net_proxy_mode" value="both">
           <div class="option-group" id="proxy_mode_group">
             <button type="button" class="option-card active" data-value="both" aria-pressed="true" onclick="setProxyMode('both')">
               <div class="option-card-title">HTTP + SOCKS5</div>
-              <div class="option-card-desc">两种都支持</div>
+              <div class="option-card-desc">双协议支持</div>
             </button>
             <button type="button" class="option-card" data-value="http" aria-pressed="false" onclick="setProxyMode('http')">
               <div class="option-card-title">仅 HTTP</div>
-              <div class="option-card-desc">拒绝 SOCKS5</div>
+              <div class="option-card-desc">仅网页代理</div>
             </button>
             <button type="button" class="option-card" data-value="socks5" aria-pressed="false" onclick="setProxyMode('socks5')">
               <div class="option-card-title">仅 SOCKS5</div>
-              <div class="option-card-desc">拒绝 HTTP</div>
+              <div class="option-card-desc">全功能代理</div>
             </button>
           </div>
         </div>
 
-        <div style="border-top: 1px dashed rgba(255,255,255,0.08); padding-top: 16px; margin-bottom: 16px;">
-          <div class="form-group" style="margin-bottom: 16px;">
-            <label class="form-label">IP 出站路由模式</label>
-            <input type="hidden" id="net_routing_mode" value="auto">
-            <div class="option-group" id="routing_mode_group">
-              <button type="button" class="option-card active" data-value="auto" aria-pressed="true" onclick="setRoutingMode('auto')">
-                <div class="option-card-title">自动配置</div>
-                <div class="option-card-desc">智能切换，最稳定</div>
-              </button>
-              <button type="button" class="option-card" data-value="fixed_ip" aria-pressed="false" onclick="setRoutingMode('fixed_ip')">
-                <div class="option-card-title">固定 IP</div>
-                <div class="option-card-desc">锁定IP，不自动切换</div>
-              </button>
-              <button type="button" class="option-card" data-value="fixed_region" aria-pressed="false" onclick="setRoutingMode('fixed_region')">
-                <div class="option-card-title">固定地区</div>
-                <div class="option-card-desc">锁定特定国家地区</div>
-              </button>
-            </div>
+        <!-- 模块 3: 访问认证 -->
+        <div style="border-top: 1px solid var(--border-color); padding-top: 14px; margin-bottom: 18px;">
+          <label class="form-label">代理账号认证（可选）</label>
+          <div style="display: flex; gap: 12px;">
+            <input id="net_proxy_user" class="input-field" style="flex: 1; min-width: 0; height: 38px; font-size: 13px;" placeholder="代理账号（留空关闭）" autocomplete="off" />
+            <input id="net_proxy_pass" type="password" class="input-field" style="flex: 1; min-width: 0; height: 38px; font-size: 13px;" placeholder="代理密码（留空不变）" autocomplete="new-password" />
           </div>
-          
-          <div id="net_force_country_group" class="form-group" style="margin-bottom: 16px; display: none;">
-            <label class="form-label" for="net_force_country">锁定国家地区</label>
-            <select id="net_force_country" class="input-field" style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: var(--text-primary); outline: none; cursor: pointer; width: 100%; height: 40px; border-radius: 8px; padding: 0 12px;">
-              <option value="">正在加载节点国家...</option>
-            </select>
-          </div>
-          
-          <div class="form-group" style="margin-bottom: 16px;">
-            <label class="form-label">IP 出站类型过滤</label>
-            <input type="hidden" id="net_routing_ip_type" value="all">
-            <div class="option-group" id="routing_ip_type_group">
-              <button type="button" class="option-card active" data-value="all" aria-pressed="true" onclick="setRoutingIpType('all')">
-                <div class="option-card-title">所有IP</div>
-                <div class="option-card-desc">机房 + 住宅</div>
-              </button>
-              <button type="button" class="option-card" data-value="residential" aria-pressed="false" onclick="setRoutingIpType('residential')">
-                <div class="option-card-title">住宅IP</div>
-                <div class="option-card-desc">静态家宽</div>
-              </button>
-              <button type="button" class="option-card" data-value="hosting" aria-pressed="false" onclick="setRoutingIpType('hosting')">
-                <div class="option-card-title">机房IP</div>
-                <div class="option-card-desc">普通机房</div>
-              </button>
-            </div>
-          </div>
-          
-          <div id="net_routing_warning" style="font-size: 12px; color: var(--text-secondary); line-height: 1.4; padding: 8px 12px; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.05); border-radius: 6px; margin-top: 8px;">
-            ℹ️ <strong>自动配置</strong>：全自动测试并选择最佳IP。在使用过程中，如果当前连接节点没有失效，将不再更换IP；如果当前节点失效，系统将立刻秒级自动漂移到其他最快的可用节点。
-          </div>
+          <div style="font-size: 11px; color: var(--text-tertiary); margin-top: 6px;">留空保持不变；若变更认证账号、密码或端口，保存后代理将重启生效</div>
         </div>
         
-        <div style="display: flex; gap: 12px; justify-content: flex-end;">
-          <button type="button" onclick="closeNetworkModal()" style="height: 40px; padding: 0 16px; font-weight: 600; border-radius: 8px; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;">取消</button>
-          <button type="submit" id="network_submit_btn" class="btn-primary" style="height: 40px; padding: 0 20px; font-weight: 600; border-radius: 8px;">保存修改</button>
+        <!-- 底部状态与操作按钮 -->
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+          <div id="network_status_msg" style="font-size: 12px; font-weight: 500; min-width: 0; flex: 1;"></div>
+          <div style="display: flex; gap: 10px; flex-shrink: 0;">
+            <button type="button" onclick="closeNetworkModal()" class="btn-header" style="height: 36px; padding: 0 16px; font-weight: 600; border-radius: 8px;">取消</button>
+            <button type="submit" id="network_submit_btn" class="btn-primary" style="height: 36px; padding: 0 18px; font-weight: 600; border-radius: 8px;">保存修改</button>
+          </div>
         </div>
       </form>
     </div>
@@ -6931,31 +6967,32 @@ function setProxyMode(value) {
 function handleRoutingModeChange(mode) {
   const countryGroup = $("net_force_country_group");
   const warningDiv = $("net_routing_warning");
+  if (!warningDiv) return;
   
   if (mode === "fixed_region") {
-    countryGroup.style.display = "block";
+    if (countryGroup) countryGroup.style.display = "block";
     warningDiv.style.color = "var(--warning)";
-    warningDiv.style.background = "rgba(245, 158, 11, 0.1)";
+    warningDiv.style.background = "rgba(245, 158, 11, 0.08)";
     warningDiv.style.border = "1px solid rgba(245, 158, 11, 0.2)";
-    warningDiv.innerHTML = `⚠️ <strong>固定地区</strong>：限制仅连接选定国家的节点，且后台仅并发测速该国家的节点。如果该国的所有可用节点都失效，会造成代理中断且<strong>绝不自动切换到其他国家</strong>的节点。`;
+    warningDiv.innerHTML = `⚠️ <strong>固定地区</strong>：仅连接选定国家的可用节点；若该国节点均失效则保持等待，不跨国切换。`;
   } else if (mode === "favorites") {
-    countryGroup.style.display = "none";
+    if (countryGroup) countryGroup.style.display = "none";
     warningDiv.style.color = "var(--warning)";
-    warningDiv.style.background = "rgba(245, 158, 11, 0.1)";
+    warningDiv.style.background = "rgba(245, 158, 11, 0.08)";
     warningDiv.style.border = "1px solid rgba(245, 158, 11, 0.2)";
-    warningDiv.innerHTML = `⚠️ <strong>仅用收藏</strong>：只连接和切换您收藏的节点。如果所有收藏的节点均失效，系统不会自动切换到未收藏的节点。请确保收藏列表中有足够多且可用的节点。`;
+    warningDiv.innerHTML = `⚠️ <strong>仅用收藏</strong>：只连接和切换已加星标的收藏节点。`;
   } else if (mode === "fixed_ip") {
-    countryGroup.style.display = "none";
+    if (countryGroup) countryGroup.style.display = "none";
     warningDiv.style.color = "var(--warning)";
-    warningDiv.style.background = "rgba(245, 158, 11, 0.1)";
+    warningDiv.style.background = "rgba(245, 158, 11, 0.08)";
     warningDiv.style.border = "1px solid rgba(245, 158, 11, 0.2)";
-    warningDiv.innerHTML = `⚠️ <strong>固定IP</strong>：锁定当前连接的节点。不管该节点是否失效，系统都绝不自动切换至其他IP；如果节点由于网络故障失效，会造成代理中断（但如果OpenVPN连接意外退出，脚本将尝试为您在后台重新拉起连接同一IP）。<br><strong>提示</strong>：您可以在主页节点列表中直接点击“连接”按钮来选择并锁定不同的IP节点。`;
+    warningDiv.innerHTML = `⚠️ <strong>固定节点</strong>：锁定当前连接节点，网络中断时仅在后台尝试原地重启，绝不自动换节点。`;
   } else {
-    countryGroup.style.display = "none";
+    if (countryGroup) countryGroup.style.display = "none";
     warningDiv.style.color = "var(--text-secondary)";
     warningDiv.style.background = "var(--bg-surface-subtle)";
-    warningDiv.style.border = "1px solid var(--border-subtle)";
-    warningDiv.innerHTML = `ℹ️ <strong>自动配置</strong>：全自动测试并选择最佳IP。在使用过程中，如果当前连接节点没有失效，将不再更换IP；如果当前节点失效，系统将立刻秒级自动漂移到其他最快的可用节点。`;
+    warningDiv.style.border = "1px solid var(--border-color)";
+    warningDiv.innerHTML = `ℹ️ <strong>自动配置</strong>：全自动择优接入，当前连接稳定时不随意更换 IP。`;
   }
 }
 
@@ -6992,8 +7029,15 @@ function populateRoutingCountries() {
 }
 
 function openCredentialsModal() {
-  $("credentials_error").style.display = "none";
-  $("credentials_success").style.display = "none";
+  const errorDivEl = $("credentials_error");
+  const successDiv = $("credentials_success");
+  const submitBtn = $("credentials_submit_btn");
+  if (errorDivEl) errorDivEl.style.display = "none";
+  if (successDiv) successDiv.style.display = "none";
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "保存修改";
+  }
   $("credentials_form").reset();
   if (state) {
     $("cred_username").value = state.username || "";
@@ -7002,6 +7046,8 @@ function openCredentialsModal() {
     $("cred_suffix").value = state.secret_path || "";
   }
   showModal("credentials_modal", "#cred_username");
+  const modalContent = $("credentials_modal") ? $("credentials_modal").querySelector(".modal-content") : null;
+  if (modalContent) modalContent.scrollTop = 0;
   $("admin_dropdown").style.display = "none";
 }
 
@@ -7102,8 +7148,17 @@ async function saveCredentials(e) {
 }
 
 function openNetworkModal() {
-  $("network_error").style.display = "none";
-  $("network_success").style.display = "none";
+  const errorDivEl = $("network_error");
+  const successDiv = $("network_success");
+  const statusMsg = $("network_status_msg");
+  const submitBtn = $("network_submit_btn");
+  if (errorDivEl) { errorDivEl.style.display = "none"; errorDivEl.textContent = ""; }
+  if (successDiv) { successDiv.style.display = "none"; successDiv.textContent = ""; }
+  if (statusMsg) statusMsg.innerHTML = "";
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "保存修改";
+  }
   $("network_form").reset();
   
   if (state) {
@@ -7120,79 +7175,100 @@ function openNetworkModal() {
   }
   
   populateRoutingCountries();
+  if (state && state.force_country) {
+    $("net_force_country").value = state.force_country;
+  }
   showModal("network_modal", "#net_proxy_port");
+  const modalContent = $("network_modal") ? $("network_modal").querySelector(".modal-content") : null;
+  if (modalContent) modalContent.scrollTop = 0;
   $("admin_dropdown").style.display = "none";
 }
 
 function closeNetworkModal() {
   hideModal("network_modal");
+  const submitBtn = $("network_submit_btn");
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "保存修改";
+  }
+  const statusMsg = $("network_status_msg");
+  if (statusMsg) statusMsg.innerHTML = "";
 }
 
 async function saveNetwork(e) {
-  e.preventDefault();
+  if (e) e.preventDefault();
   const errorDivEl = $("network_error");
   const successDiv = $("network_success");
+  const statusMsg = $("network_status_msg");
   const submitBtn = $("network_submit_btn");
   
   errorDivEl.style.display = "none";
+  errorDivEl.textContent = "";
   successDiv.style.display = "none";
+  successDiv.textContent = "";
+  if (statusMsg) statusMsg.innerHTML = "";
   
-  const proxyPort = parseInt($("net_proxy_port").value);
-  const probeConcurrency = parseInt($("net_probe_concurrency").value);
+  const proxyPort = parseInt($("net_proxy_port").value, 10);
+  const probeConcurrency = parseInt($("net_probe_concurrency").value, 10);
   const proxyUser = ($("net_proxy_user").value || "").trim();
   const proxyPass = $("net_proxy_pass").value || "";
   const proxyMode = $("net_proxy_mode").value || "both";
-  const routingMode = $("net_routing_mode").value;
+  const routingMode = $("net_routing_mode").value || "auto";
   const forceCountry = $("net_force_country").value;
-  const routingIpType = $("net_routing_ip_type").value;
+  const routingIpType = $("net_routing_ip_type").value || "all";
+  
+  function showFormError(msg) {
+    errorDivEl.textContent = msg;
+    errorDivEl.style.display = "block";
+    if (statusMsg) statusMsg.innerHTML = `<span style="color: var(--danger);">✕ ${esc(msg)}</span>`;
+    submitBtn.disabled = false;
+    submitBtn.textContent = "保存修改";
+    const modalContent = $("network_modal") ? $("network_modal").querySelector(".modal-content") : null;
+    if (modalContent) modalContent.scrollTop = 0;
+  }
   
   if (isNaN(proxyPort) || proxyPort < 1024 || proxyPort > 65535) {
-    errorDivEl.textContent = "代理出站端口范围必须在 1024 至 65535 之间";
-    errorDivEl.style.display = "block";
+    showFormError("代理出站端口范围必须在 1024 至 65535 之间");
     return;
   }
 
   if (isNaN(probeConcurrency) || probeConcurrency < 1 || probeConcurrency > 10) {
-    errorDivEl.textContent = "节点探测并发数必须在 1 至 10 之间";
-    errorDivEl.style.display = "block";
+    showFormError("节点探测并发数必须在 1 至 10 之间");
     return;
   }
 
   if (state && proxyPort === state.port) {
-    errorDivEl.textContent = "代理出站端口不能与网页管理端口相同";
-    errorDivEl.style.display = "block";
+    showFormError("代理出站端口不能与网页管理端口相同");
     return;
   }
   
   if (proxyUser && !/^[A-Za-z0-9_-]{3,32}$/.test(proxyUser)) {
-    errorDivEl.textContent = "代理账号需 3-32 位字母/数字/_/-";
-    errorDivEl.style.display = "block";
+    showFormError("代理账号需 3-32 位字母/数字/_/-");
     return;
   }
   if (proxyPass && (proxyPass.length < 8 || proxyPass.length > 64 || /\s/.test(proxyPass))) {
-    errorDivEl.textContent = "代理密码需 8-64 位且不能含空格";
-    errorDivEl.style.display = "block";
+    showFormError("代理密码需 8-64 位且不能含空格");
     return;
   }
   if (!["both", "http", "socks5"].includes(proxyMode)) {
-    errorDivEl.textContent = "代理协议类型无效";
-    errorDivEl.style.display = "block";
+    showFormError("代理协议类型无效");
     return;
   }
 
   if (routingMode === "fixed_region" && !forceCountry) {
-    errorDivEl.textContent = "请选择一个要锁定的目标国家";
-    errorDivEl.style.display = "block";
+    showFormError("请选择一个要锁定的目标国家");
     return;
   }
   if (routingMode === "fixed_ip" && !(state && (state.active_openvpn_node_id || state.fixed_node_id))) {
-    errorDivEl.textContent = "启用固定 IP 前，请先连接一个要锁定的节点";
-    errorDivEl.style.display = "block";
+    showFormError("启用固定 IP 前，请先连接一个要锁定的节点");
     return;
   }
   
   submitBtn.disabled = true;
   submitBtn.textContent = "正在保存...";
+  if (statusMsg) {
+    statusMsg.innerHTML = `<span style="color: var(--text-secondary);"><span class="badge-pulse" style="margin-right: 4px;"></span>正在应用策略...</span>`;
+  }
   
   try {
     const res = await fetchWithTimeout("./api/update_settings", {
@@ -7208,38 +7284,46 @@ async function saveNetwork(e) {
         force_country: forceCountry,
         routing_ip_type: routingIpType
       })
-    }, 25000);
-    const data = await readJsonResponse(res, "保存代理设置失败");
+    }, 20000);
+    
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_) {
+      if (!res.ok) throw new Error(`服务器响应异常 (${res.status})`);
+    }
+    
     if (res.ok && data.ok) {
       if (data.restart_needed) {
+        if (statusMsg) statusMsg.innerHTML = `<span style="color: var(--primary);">保存成功！服务重启中，4 秒后自动刷新...</span>`;
         successDiv.textContent = "保存成功！代理设置已变更，页面将在 4 秒内自动刷新...";
         successDiv.style.display = "block";
-        
+        submitBtn.textContent = "已重启刷新";
         const inputs = $("network_form").querySelectorAll("input, button");
         inputs.forEach(el => el.disabled = true);
-        
         setTimeout(() => {
           window.location.reload();
         }, 4000);
       } else {
-        successDiv.textContent = "配置保存成功，已即时生效！";
+        const msg = data.message || "配置保存成功，已即时生效！";
+        if (statusMsg) statusMsg.innerHTML = `<span style="color: var(--success);">✓ ${esc(msg)}</span>`;
+        successDiv.textContent = msg;
         successDiv.style.display = "block";
+        submitBtn.textContent = "保存成功 ✓";
         setTimeout(() => {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "保存修改";
+          if (statusMsg) statusMsg.innerHTML = "";
           closeNetworkModal();
           load();
-        }, 1500);
+        }, 1200);
       }
     } else {
-      errorDivEl.textContent = data.error || "保存失败，请检查输入";
-      errorDivEl.style.display = "block";
-      submitBtn.disabled = false;
-      submitBtn.textContent = "保存修改";
+      showFormError(data.error || "保存失败，请检查输入");
     }
   } catch (err) {
-    errorDivEl.textContent = "连接服务器失败，请稍后重试";
-    errorDivEl.style.display = "block";
-    submitBtn.disabled = false;
-    submitBtn.textContent = "保存修改";
+    const errorText = (err && err.message) ? err.message : "连接服务器超时或失败，请稍后重试";
+    showFormError(errorText);
   }
 }
 

@@ -1544,5 +1544,18 @@ class ProbeBudgetTests(unittest.TestCase):
         finally:
             Path(script_path).unlink(missing_ok=True)
 
+    def test_settings_modal_structure_and_update_settings_logic(self) -> None:
+        self.assertIn('id="network_status_msg"', manager.INDEX_HTML)
+        self.assertIn('function saveNetwork', manager.INDEX_HTML)
+        self.assertIn('function openNetworkModal', manager.INDEX_HTML)
+        self.assertIn('class="option-card active" data-value="auto" aria-pressed="true"', manager.INDEX_HTML)
+        self.assertIn('class="option-card" data-value="fixed_region"', manager.INDEX_HTML)
+        self.assertIn('class="option-card" data-value="fixed_ip"', manager.INDEX_HTML)
+        
+        # Test stop_active_openvpn does not raise when no active process
+        manager.stop_active_openvpn()
+        self.assertFalse(manager.active_openvpn_running())
+        self.assertEqual("", manager.active_openvpn_node_id)
+
 if __name__ == "__main__":
     unittest.main()

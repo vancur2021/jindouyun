@@ -3915,7 +3915,7 @@ def maintain_valid_nodes(force: bool = False) -> str:
             log_to_json("INFO", "Main", msg)
 
             set_state(is_connecting=True, last_check_message="正在并发检测所有节点可用性...")
-            tested_results = test_multiple_nodes(to_test_ids, target_available=TARGET_VALID_NODES)
+            tested_results = test_multiple_nodes(to_test_ids, target_available=None)
         with lock:
             if not connection_attempt_lock.locked():
                 is_connecting = False
@@ -5108,7 +5108,9 @@ class Handler(BaseHTTPRequestHandler):
                 node_ids = [str(node_id or "").strip() for node_id in node_ids]
                 node_ids = [node_id for node_id in node_ids if node_id]
                 if len(node_ids) > MANUAL_TEST_NODE_LIMIT:
-                    self.send_json({"ok": False, "error": f"单次最多测试 {MANUAL_TEST_NODE_LIMIT} 个节点"}, HTTPStatus.BAD_REQUEST)
+                    # 超过单次同步上限时，自动转由统一异步调度流水线平滑处理，杜绝冲突与超时
+                    status_info = start_async_batch_test(node_ids)
+                    self.send_json({"ok": True, "delegated_async": True, **status_info})
                     return
                 tested_nodes = test_multiple_nodes(node_ids, priority=True)
                 self.send_json({"ok": True, "nodes": tested_nodes})

@@ -1412,6 +1412,71 @@
       white-space: nowrap;
       border: 0;
     }
+
+    .auto-dispatch-control {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 42px;
+      padding: 0 14px;
+      background: var(--bg-surface-subtle);
+      border: 1px solid var(--border-color);
+      border-radius: 980px;
+      cursor: pointer;
+      user-select: none;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+      box-sizing: border-box;
+    }
+    .auto-dispatch-control:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-color-hover);
+    }
+    .auto-dispatch-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+    .apple-switch {
+      position: relative;
+      display: inline-block;
+      width: 38px;
+      height: 22px;
+      margin: 0;
+      cursor: pointer;
+    }
+    .apple-switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+    .apple-switch-slider {
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background-color: rgba(120, 120, 128, 0.24);
+      border-radius: 980px;
+      transition: background-color 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .apple-switch-slider:before {
+      position: absolute;
+      content: "";
+      height: 18px;
+      width: 18px;
+      left: 2px;
+      bottom: 2px;
+      background-color: white;
+      border-radius: 50%;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .apple-switch input:checked + .apple-switch-slider {
+      background-color: var(--success);
+    }
+    .apple-switch input:checked + .apple-switch-slider:before {
+      transform: translateX(16px);
+    }
+
   </style>
 </head>
 <body>
@@ -1537,6 +1602,13 @@
       <option value="purity">IP纯净度最高</option>
       <option value="uptime">连续在线最久</option>
     </select>
+    <div class="auto-dispatch-control" title="开启后自动从当前筛选结果中优选最佳节点并自愈；关闭后仅手动连接，不自动切换">
+      <span class="auto-dispatch-label">自动调度</span>
+      <label class="apple-switch" for="switch_auto_dispatch">
+        <input type="checkbox" id="switch_auto_dispatch" onchange="toggleAutoDispatch(this.checked)">
+        <span class="apple-switch-slider"></span>
+      </label>
+    </div>
     <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestAll()" style="height: 42px;">全部检测</button>
     <span id="batch_test_status" style="font-size: 13px; color: var(--text-secondary); align-self: center;"></span>
     <button id="btn_batch_purity" class="toolbar-btn" type="button" onclick="batchPurityCurrentPage()" style="height: 42px; gap: 6px;">
@@ -1729,28 +1801,16 @@
           </div>
 
           <div style="margin-bottom: 14px;">
-            <label class="form-label" style="font-size: 12px;">调度系统模式</label>
             <input type="hidden" id="net_dispatch_mode" value="auto">
-            <div class="option-group" id="dispatch_mode_group" style="margin-bottom: 12px;">
-              <button type="button" class="option-card active" data-value="auto" aria-pressed="true" onclick="setDispatchMode('auto')">
-                <div class="option-card-title">🤖 自动调度</div>
-                <div class="option-card-desc">自动检测筛选IP池，检测后自动切至排序第1位</div>
-              </button>
-              <button type="button" class="option-card" data-value="manual" aria-pressed="false" onclick="setDispatchMode('manual')">
-                <div class="option-card-title">👤 手动调度</div>
-                <div class="option-card-desc">手动选定节点，检测后不自动切换</div>
-              </button>
-            </div>
-
-            <label class="form-label" style="font-size: 12px;">出站候选筛选池范围</label>
+            <label class="form-label" style="font-size: 12px;">出站调度模式</label>
             <input type="hidden" id="net_routing_mode" value="auto">
             <div class="option-group" id="routing_mode_group">
               <button type="button" class="option-card active" data-value="auto" aria-pressed="true" onclick="setRoutingMode('auto')">
-                <div class="option-card-title">全网筛选池</div>
+                <div class="option-card-title">全网最优自愈</div>
                 <div class="option-card-desc">从全部可用节点中优选</div>
               </button>
               <button type="button" class="option-card" data-value="fixed_region" aria-pressed="false" onclick="setRoutingMode('fixed_region')">
-                <div class="option-card-title">指定国家筛选池</div>
+                <div class="option-card-title">锁定特定国家</div>
                 <div class="option-card-desc">限定目标国节点池中优选</div>
               </button>
               <button type="button" class="option-card" data-value="fixed_ip" aria-pressed="false" onclick="setRoutingMode('fixed_ip')">
@@ -2340,6 +2400,11 @@ function restoreUiPrefs() {
   updateCountryFilterLabel();
   updateFavPanelUI();
   updateResetFiltersButton();
+  const autoSwitch = $("switch_auto_dispatch");
+  if (autoSwitch) {
+    const isAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
+    autoSwitch.checked = Boolean(isAuto);
+  }
 }
 
 function hasActiveUiFilters() {
@@ -3387,6 +3452,39 @@ async function batchTestAll() {
     if (btn) btn.textContent = "全部检测";
     alert("批量检测失败: " + (e.message || "未知错误"));
     if (statusEl) statusEl.textContent = "启动失败";
+  }
+}
+
+
+async function toggleAutoDispatch(enabled) {
+  const nextMode = enabled ? "auto" : "manual";
+  try {
+    const res = await fetchWithTimeout("./api/update_routing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        routing_mode: (state && state.routing_mode) || "auto",
+        dispatch_mode: nextMode,
+        force_country: (state && state.force_country) || "",
+        routing_ip_type: (state && state.routing_ip_type) || "all"
+      })
+    }, 10000);
+    const data = await readJsonResponse(res, "切换调度模式失败");
+    if (data.ok) {
+      if (state) {
+        state.dispatch_mode = nextMode;
+        state.is_auto_dispatch = enabled;
+      }
+      // 如果刚开启了自动调度且当前没有连接，主动触发一次快速自愈
+      if (enabled && (!state || !state.active_openvpn_node_id)) {
+        fetchWithTimeout("./api/check", { method: "POST" }, 5000).catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.error("切换自动调度失败:", err);
+    const autoSwitch = $("switch_auto_dispatch");
+    if (autoSwitch) autoSwitch.checked = !enabled;
+    alert("切换调度模式失败: " + (err.message || "网络异常"));
   }
 }
 

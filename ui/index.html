@@ -1754,39 +1754,64 @@
 
       <form id="network_form" onsubmit="saveNetwork(event)">
         
-        <!-- 【阶段一：IP 候选池监测与健康治理】 -->
+        <!-- 【阶段一：IP 候选池自动巡检与增量同步】 -->
         <div style="background: var(--bg-surface-subtle); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 16px; margin-bottom: 16px;">
           <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
             <div style="width: 26px; height: 26px; border-radius: 7px; background: var(--primary-tint); border: 1px solid var(--primary-border); display: flex; align-items: center; justify-content: center; color: var(--primary); font-size: 13px; font-weight: 700;">1</div>
             <div>
-              <div style="font-size: 14px; font-weight: 600; color: var(--text-primary); letter-spacing: -0.01em;">IP 候选池监测与健康治理</div>
-              <div style="font-size: 11px; color: var(--text-tertiary);">持续巡检全池、自动剔除死节点并按 0-100 综合分动态排序</div>
+              <div style="font-size: 14px; font-weight: 600; color: var(--text-primary); letter-spacing: -0.01em;">IP 候选池自动巡检与增量同步</div>
+              <div style="font-size: 11px; color: var(--text-tertiary);">巡检测活定时任务与节点增量同步（生产者）分离调度</div>
             </div>
           </div>
 
-          <div style="display: flex; gap: 10px; align-items: flex-end; margin-bottom: 12px; flex-wrap: wrap;">
-            <label style="flex: 1 1 240px; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--bg-surface); cursor: pointer; font-size: 13px; color: var(--text-primary);">
-              <input type="checkbox" id="net_auto_fetch_enabled" checked style="width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer;">
-              <span style="font-weight: 500;">开启后台自动巡检与失效淘汰</span>
-            </label>
-            <div style="flex: 0 1 160px;">
-              <label class="form-label" for="net_fetch_interval_minutes" style="margin-bottom: 4px; font-size: 11px;">巡检周期 (分钟)</label>
-              <input type="number" id="net_fetch_interval_minutes" class="input-field" required min="1" max="120" placeholder="10" style="height: 38px; font-size: 13px; width: 100%; border-radius: 10px;">
+          <!-- 子配置 A：自动检测定时任务（测活巡检） -->
+          <div style="background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;">
+            <div style="font-size: 12px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
+              <span style="display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--primary);"></span>
+              自动检测定时任务（测活巡检）
+            </div>
+            <div style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px;">
+              <label style="flex: 1 1 200px; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--bg-surface-subtle); cursor: pointer; font-size: 13px; color: var(--text-primary);">
+                <input type="checkbox" id="net_auto_check_enabled" checked style="width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer;">
+                <span style="font-weight: 500;">开启自动定时检测</span>
+              </label>
+              <div style="flex: 0 1 130px;">
+                <label class="form-label" for="net_check_interval_minutes" style="margin-bottom: 4px; font-size: 11px;">检测周期 (分钟)</label>
+                <input type="number" id="net_check_interval_minutes" class="input-field" required min="1" max="120" placeholder="20" style="height: 38px; font-size: 13px; width: 100%; border-radius: 10px;">
+              </div>
+              <div style="flex: 0 1 130px;">
+                <label class="form-label" for="net_probe_concurrency" style="margin-bottom: 4px; font-size: 11px;">并发探测上限</label>
+                <input type="number" id="net_probe_concurrency" class="input-field" required min="1" max="10" placeholder="3" style="height: 38px; font-size: 13px; width: 100%; border-radius: 10px;">
+              </div>
+            </div>
+            <div style="font-size: 11px; color: var(--text-tertiary); line-height: 1.4;">
+              按设定周期在后台自动并发探测池内节点连通性与真实延迟，失效节点自动标记或淘汰，保持可用池健康。
             </div>
           </div>
 
-          <div style="display: flex; gap: 12px; align-items: center; margin-bottom: 10px;">
-            <div style="flex: 1;">
-              <label class="form-label" for="net_probe_concurrency" style="margin-bottom: 4px; font-size: 11px;">并发探测上限 (线程数)</label>
-              <input type="number" id="net_probe_concurrency" class="input-field" required min="1" max="10" placeholder="3" style="height: 38px; font-size: 13px; width: 100%; border-radius: 10px;">
+          <!-- 子配置 B：VPNGate 节点自动增量同步（生产者） -->
+          <div style="background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;">
+            <div style="font-size: 12px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
+              <span style="display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--success);"></span>
+              VPNGate 节点同步（增量生产者）
             </div>
-            <div style="flex: 1.5; font-size: 11px; color: var(--text-tertiary); line-height: 1.4; padding-top: 14px;">
-              低配 VPS 建议保持 3，防止探活过快占用 CPU 资源。
+            <div style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px;">
+              <label style="flex: 1 1 200px; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--bg-surface-subtle); cursor: pointer; font-size: 13px; color: var(--text-primary);">
+                <input type="checkbox" id="net_auto_fetch_enabled" checked style="width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer;">
+                <span style="font-weight: 500;">开启后台自动同步</span>
+              </label>
+              <div style="flex: 0 1 130px;">
+                <label class="form-label" for="net_fetch_interval_minutes" style="margin-bottom: 4px; font-size: 11px;">同步周期 (分钟)</label>
+                <input type="number" id="net_fetch_interval_minutes" class="input-field" required min="1" max="120" placeholder="60" style="height: 38px; font-size: 13px; width: 100%; border-radius: 10px;">
+              </div>
+            </div>
+            <div style="font-size: 11px; color: var(--text-tertiary); line-height: 1.4;">
+              仅作为“生产者”定时从官方拉取最新节点存入本地 IP 池，<strong>绝不触发网络测活探针</strong>，零延迟干扰。
             </div>
           </div>
 
           <div style="font-size: 11px; color: var(--text-secondary); line-height: 1.45; padding: 10px 12px; background: rgba(0, 113, 227, 0.05); border: 1px solid rgba(0, 113, 227, 0.15); border-radius: 10px;">
-            🌊 <strong>治理原则</strong>：连接超时/满载的不可用节点将自动剔除并拉黑入刑 30 分钟；所有可用节点基于<strong>“纯净度(25分) + 延迟(25分) + 连通稳定性(30分) + 存活与住宅属性(20分)”</strong>综合排序，生成高分健康池。
+            🌊 <strong>治理原则</strong>：连接超时/满载的不可用节点将自动剔除并拉黑入刑 30 分钟；所有可用节点基于<strong>“纯净度(25分) + 延迟(25分) + 连通稳定性(30分) + 存活与住宅属性(20分)”</strong>综合排序。
           </div>
         </div>
 
@@ -4349,8 +4374,10 @@ function openNetworkModal() {
   if (state) {
     if ($("net_proxy_port")) $("net_proxy_port").value = state.proxy_port || 7928;
     if ($("net_probe_concurrency")) $("net_probe_concurrency").value = state.probe_concurrency || 3;
+    if ($("net_auto_check_enabled")) $("net_auto_check_enabled").checked = state.auto_check_enabled !== false;
+    if ($("net_check_interval_minutes")) $("net_check_interval_minutes").value = state.check_interval_minutes || 20;
     if ($("net_auto_fetch_enabled")) $("net_auto_fetch_enabled").checked = state.auto_fetch_enabled !== false;
-    if ($("net_fetch_interval_minutes")) $("net_fetch_interval_minutes").value = state.fetch_interval_minutes || 10;
+    if ($("net_fetch_interval_minutes")) $("net_fetch_interval_minutes").value = state.fetch_interval_minutes || 60;
     if ($("net_proxy_user")) $("net_proxy_user").value = state.proxy_user || "";
     if ($("net_proxy_pass")) $("net_proxy_pass").value = "";
     selectOptionCard('proxy_mode', state.proxy_mode || "both");
@@ -4388,8 +4415,10 @@ async function saveNetwork(e) {
   
   const proxyPort = parseInt($("net_proxy_port").value, 10);
   const probeConcurrency = parseInt($("net_probe_concurrency").value, 10);
+  const autoCheckEnabled = $("net_auto_check_enabled") ? Boolean($("net_auto_check_enabled").checked) : true;
+  const checkIntervalMinutes = $("net_check_interval_minutes") ? parseInt($("net_check_interval_minutes").value, 10) : 20;
   const autoFetchEnabled = $("net_auto_fetch_enabled") ? Boolean($("net_auto_fetch_enabled").checked) : true;
-  const fetchIntervalMinutes = $("net_fetch_interval_minutes") ? parseInt($("net_fetch_interval_minutes").value, 10) : 10;
+  const fetchIntervalMinutes = $("net_fetch_interval_minutes") ? parseInt($("net_fetch_interval_minutes").value, 10) : 60;
   const proxyUser = ($("net_proxy_user").value || "").trim();
   const proxyPass = $("net_proxy_pass").value || "";
   const proxyMode = $("net_proxy_mode").value || "both";
@@ -4417,8 +4446,13 @@ async function saveNetwork(e) {
     return;
   }
 
+  if (isNaN(checkIntervalMinutes) || checkIntervalMinutes < 1 || checkIntervalMinutes > 120) {
+    showFormError("自动检测周期必须在 1 至 120 分钟之间");
+    return;
+  }
+
   if (isNaN(fetchIntervalMinutes) || fetchIntervalMinutes < 1 || fetchIntervalMinutes > 120) {
-    showFormError("增量拉取间隔必须在 1 至 120 分钟之间");
+    showFormError("增量同步周期必须在 1 至 120 分钟之间");
     return;
   }
 
@@ -4455,6 +4489,8 @@ async function saveNetwork(e) {
       body: JSON.stringify({
         proxy_port: proxyPort,
         probe_concurrency: probeConcurrency,
+        auto_check_enabled: autoCheckEnabled,
+        check_interval_minutes: checkIntervalMinutes,
         auto_fetch_enabled: autoFetchEnabled,
         fetch_interval_minutes: fetchIntervalMinutes,
         proxy_user: proxyUser,

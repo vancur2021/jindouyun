@@ -1549,6 +1549,8 @@ class ProbeBudgetTests(unittest.TestCase):
         self.assertIn('function saveNetwork', manager.INDEX_HTML)
         self.assertIn('function openNetworkModal', manager.INDEX_HTML)
         self.assertIn('id="switch_auto_dispatch"', manager.INDEX_HTML)
+        self.assertIn('id="net_auto_check_enabled"', manager.INDEX_HTML)
+        self.assertIn('id="net_check_interval_minutes"', manager.INDEX_HTML)
         self.assertIn('id="net_auto_fetch_enabled"', manager.INDEX_HTML)
         self.assertIn('id="net_fetch_interval_minutes"', manager.INDEX_HTML)
         
@@ -2112,14 +2114,14 @@ assert.strictEqual(elements.btn_reset_filters.style.display, 'none');
             if len(maintain_calls) >= 2:
                 raise StopIteration("stop-loop")
 
-        def fake_maintain(force: bool = False) -> str:
+        def fake_check(target_ids: list[str] | None = None) -> str:
             maintain_calls.append(fake_now[0])
-            return "没有拉取到新节点"
+            return "跳过本次检测"
 
         with (
             mock.patch.object(manager.time, "time", side_effect=fake_time),
             mock.patch.object(manager.time, "sleep", side_effect=fake_sleep),
-            mock.patch.object(manager, "maintain_valid_nodes", side_effect=fake_maintain),
+            mock.patch.object(manager, "check_nodes_pool", side_effect=fake_check),
             mock.patch.object(manager, "active_openvpn_running", return_value=False),
             mock.patch.object(manager, "log_to_json"),
         ):
@@ -2326,6 +2328,71 @@ assert.strictEqual(elements.btn_reset_filters.style.display, 'none');
              mock.patch.object(manager, "connect_node") as mock_connect_manual:
             manager.reconcile_auto_dispatch(reason="测试手动模式")
             mock_connect_manual.assert_not_called()
+
+    def test_incremental_fetch_nodes_is_pure_producer_without_probing(self) -> None:
+        """测试更新节点仅作为生产者入池，绝对不触发探针测活"""
+        manager.write_json(manager.NODES_FILE, [])
+        new_cand = self._make_node("cand-producer-1", "198.51.100.99", status="not_checked", probed_at=0)
+        with (
+            mock.patch.object(manager, "fetch_candidates", return_value=[new_cand]),
+            mock.patch.object(manager, "test_multiple_nodes") as probe_mock,
+            mock.patch.object(manager, "auto_switch_node") as switch_mock,
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            summary = manager.incremental_fetch_nodes()
+
+        self.assertIn("新增 1 个", summary)
+        probe_mock.assert_not_called()
+        switch_mock.assert_not_called()
+        stored = manager.read_nodes()
+        self.assertEqual(1, len(stored))
+        self.assertEqual("cand-producer-1", stored[0]["id"])
+        self.assertEqual("not_checked", stored[0]["probe_status"])
+
+    def test_check_nodes_pool_is_pure_inspector_without_fetching(self) -> None:
+        """测试自动检测任务作为消费者巡检，绝对不从外部网络拉取新节点"""
+        n1 = self._make_node("pool-node-1", "198.51.100.101", status="not_checked", probed_at=0)
+        manager.write_json(manager.NODES_FILE, [n1])
+        probed_ids: list[str] = []
+
+        def fake_test_multiple(node_ids, **kwargs):
+            probed_ids.extend(node_ids)
+            return [{"id": nid, "probe_status": "available", "latency_ms": 25, "composite_score": 85} for nid in node_ids]
+
+        with (
+            mock.patch.object(manager, "fetch_candidates") as fetch_mock,
+            mock.patch.object(manager, "test_multiple_nodes", side_effect=fake_test_multiple),
+            mock.patch.object(manager, "auto_check_purity"),
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            report = manager.check_nodes_pool()
+
+        fetch_mock.assert_not_called()
+        self.assertEqual(["pool-node-1"], probed_ids)
+        self.assertIn("自动检测定时任务完成", report)
+
+    def test_effective_check_schedule_and_settings_persistence(self) -> None:
+        """测试自动检测定时任务配置的校验、持久化与生效计算"""
+        ui_auth = manager.DATA_DIR / "ui_auth.json"
+        manager.write_json(ui_auth, {
+            "auto_check_enabled": True,
+            "check_interval_minutes": 35,
+            "auto_fetch_enabled": False,
+            "fetch_interval_minutes": 45,
+        })
+        cfg = manager.load_ui_config()
+        self.assertTrue(cfg["auto_check_enabled"])
+        self.assertEqual(35, cfg["check_interval_minutes"])
+        self.assertFalse(cfg["auto_fetch_enabled"])
+        self.assertEqual(45, cfg["fetch_interval_minutes"])
+
+        chk_enabled, chk_secs = manager.effective_check_schedule(cfg)
+        self.assertTrue(chk_enabled)
+        self.assertEqual(35 * 60, chk_secs)
+
+        fetch_enabled, fetch_secs = manager.effective_fetch_schedule(cfg)
+        self.assertFalse(fetch_enabled)
+        self.assertEqual(45 * 60, fetch_secs)
 
 if __name__ == "__main__":
     unittest.main()

@@ -657,8 +657,10 @@ def load_ui_config() -> dict[str, Any]:
             "favorite_node_ids": [],
             "fav_fail_fallback": False,
             "discovery_countries": [],
+            "auto_check_enabled": True,
+            "check_interval_minutes": bounded_int(round(CHECK_INTERVAL_SECONDS / 60), 20, 1, 120),
             "auto_fetch_enabled": True,
-            "fetch_interval_minutes": bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 10, 1, 120),
+            "fetch_interval_minutes": bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 60, 1, 120),
             "proxy_user": "",
             "proxy_pass": "",
             "proxy_mode": "both",
@@ -674,7 +676,7 @@ def load_ui_config() -> dict[str, Any]:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
                 for key, val in data.items():
                     config[key] = val
-                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "auto_fetch_enabled", "fetch_interval_minutes", "dispatch_mode"]:
+                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "auto_check_enabled", "check_interval_minutes", "auto_fetch_enabled", "fetch_interval_minutes", "dispatch_mode"]:
                     if key not in data:
                         updated = True
             except Exception:
@@ -713,12 +715,23 @@ def load_ui_config() -> dict[str, Any]:
             config["discovery_countries"] = normalized_discovery_countries
             updated = True
 
+        normalized_auto_check = bool(config.get("auto_check_enabled", True))
+        if normalized_auto_check is not config.get("auto_check_enabled"):
+            config["auto_check_enabled"] = normalized_auto_check
+            updated = True
+
+        default_check_mins = bounded_int(round(CHECK_INTERVAL_SECONDS / 60), 20, 1, 120)
+        normalized_check_mins = bounded_int(config.get("check_interval_minutes"), default_check_mins, 1, 120)
+        if normalized_check_mins != config.get("check_interval_minutes"):
+            config["check_interval_minutes"] = normalized_check_mins
+            updated = True
+
         normalized_auto_fetch = bool(config.get("auto_fetch_enabled", True))
         if normalized_auto_fetch is not config.get("auto_fetch_enabled"):
             config["auto_fetch_enabled"] = normalized_auto_fetch
             updated = True
 
-        default_fetch_mins = bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 10, 1, 120)
+        default_fetch_mins = bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 60, 1, 120)
         normalized_fetch_mins = bounded_int(config.get("fetch_interval_minutes"), default_fetch_mins, 1, 120)
         if normalized_fetch_mins != config.get("fetch_interval_minutes"):
             config["fetch_interval_minutes"] = normalized_fetch_mins
@@ -751,12 +764,21 @@ def is_auto_dispatch(ui_cfg: dict[str, Any] | None = None) -> bool:
     dispatch_mode = normalize_dispatch_mode(cfg.get("dispatch_mode"), routing_mode)
     return dispatch_mode == "auto"
 
+def effective_check_schedule(ui_cfg: dict[str, Any] | None = None) -> tuple[bool, int]:
+    cfg = load_ui_config() if ui_cfg is None else ui_cfg
+    enabled = bool(cfg.get("auto_check_enabled", True))
+    if CHECK_INTERVAL_SECONDS < 60:
+        return enabled, CHECK_INTERVAL_SECONDS
+    default_mins = bounded_int(round(CHECK_INTERVAL_SECONDS / 60), 20, 1, 120)
+    mins = bounded_int(cfg.get("check_interval_minutes"), default_mins, 1, 120)
+    return enabled, mins * 60
+
 def effective_fetch_schedule(ui_cfg: dict[str, Any] | None = None) -> tuple[bool, int]:
     cfg = load_ui_config() if ui_cfg is None else ui_cfg
     enabled = bool(cfg.get("auto_fetch_enabled", True))
     if FETCH_INTERVAL_SECONDS < 60:
         return enabled, FETCH_INTERVAL_SECONDS
-    default_mins = bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 10, 1, 120)
+    default_mins = bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 60, 1, 120)
     mins = bounded_int(cfg.get("fetch_interval_minutes"), default_mins, 1, 120)
     return enabled, mins * 60
 
@@ -920,6 +942,10 @@ def get_state() -> dict[str, Any]:
     state["fixed_node_id"] = ui_cfg.get("fixed_node_id", "")
     state["favorite_node_ids"] = ui_cfg.get("favorite_node_ids", [])
     state["discovery_countries"] = normalize_discovery_countries(ui_cfg.get("discovery_countries"))
+    auto_check_enabled, effective_check_secs = effective_check_schedule(ui_cfg)
+    state["auto_check_enabled"] = auto_check_enabled
+    state["check_interval_minutes"] = bounded_int(ui_cfg.get("check_interval_minutes"), max(1, round(effective_check_secs / 60)), 1, 120)
+    state["check_interval_seconds"] = effective_check_secs
     auto_fetch_enabled, effective_fetch_secs = effective_fetch_schedule(ui_cfg)
     state["auto_fetch_enabled"] = auto_fetch_enabled
     state["fetch_interval_minutes"] = bounded_int(ui_cfg.get("fetch_interval_minutes"), max(1, round(effective_fetch_secs / 60)), 1, 120)
@@ -4126,38 +4152,107 @@ def incremental_fetch_nodes() -> str:
         print(f"[增量拉取] {summary}", flush=True)
         log_to_json("INFO", "Main", summary)
         valid_nodes_count = len([n for n in merged if n.get("probe_status") == "available"])
-        routed_valid_count = len(apply_routing_filters([n for n in merged if n.get("probe_status") == "available"], ui_cfg))
         set_state(
             last_fetch_at=time.time(),
             last_pool_added_count=merge_stats["added"],
             last_pool_pruned_count=merge_stats["pruned_unavailable"],
             valid_nodes=valid_nodes_count,
         )
-
-        # Only probe newly fetched candidates when the routed pool is short on valid standby nodes.
-        if routed_valid_count < TARGET_VALID_NODES:
-            with lock:
-                latest_nodes = read_nodes()
-                to_probe = [
-                    n for n in latest_nodes
-                    if not n.get("active") and n.get("probe_status") == "not_checked"
-                ]
-                to_probe = apply_routing_filters(to_probe, ui_cfg, include_unknown_ip_type=True)
-                to_probe.sort(key=probe_priority_key)
-                probe_ids = [n["id"] for n in to_probe[:INITIAL_CONNECT_TEST_LIMIT] if n.get("id")]
-            if probe_ids:
-                needed = max(1, TARGET_VALID_NODES - routed_valid_count)
-                test_multiple_nodes(probe_ids, target_available=needed)
-
-        with lock:
-            connecting_now = is_connecting
-        if ui_cfg.get("connection_enabled", True) and not active_openvpn_running() and not connecting_now:
-            if ui_cfg.get("routing_mode", "auto") == "fixed_ip":
-                reconnect_fixed_node_if_needed(ui_cfg)
-            else:
-                auto_switch_node()
         return summary
     finally:
+        maintenance_lock.release()
+
+def check_nodes_pool(target_ids: list[str] | None = None) -> str:
+    """自动检测定时任务 / 节点巡检器：纯测活消费者。
+
+    仅对本地 IP 池中待测节点进行连通性与延迟探针测活，绝不拉取外部节点。
+    测活完成后若开启自动调度，触发路由优选。
+    """
+    ensure_dirs()
+    if not maintenance_lock.acquire(blocking=False):
+        msg = "节点检测或维护任务正在运行，跳过本次检测"
+        set_state(last_check_message=msg)
+        return msg
+    try:
+        ui_cfg = load_ui_config()
+        with lock:
+            current_nodes = read_nodes()
+            filtered_pool = get_filtered_candidates_pool(current_nodes, ui_cfg)
+            now_ts = time.time()
+            if target_ids is not None:
+                target_set = set(target_ids)
+                to_test = [n for n in filtered_pool if n.get("id") in target_set and not n.get("active")]
+            else:
+                to_test = [
+                    n for n in filtered_pool
+                    if not n.get("active")
+                    and (
+                        n.get("probe_status") != "available"
+                        or (now_ts - float(n.get("probed_at", 0) or 0) > 300)
+                    )
+                ]
+            to_test.sort(key=probe_priority_key)
+            to_test_ids = [n["id"] for n in to_test if n.get("id")]
+
+        if not to_test_ids:
+            msg = "当前没有需要检测的候选节点"
+            print(f"[自动检测任务] {msg}", flush=True)
+            log_to_json("INFO", "Main", msg)
+            set_state(last_check_at=time.time(), last_check_message=msg)
+            return msg
+
+        msg = f"开始执行自动检测定时任务，待检测节点共 {len(to_test_ids)} 个"
+        print(f"[自动检测任务] {msg}", flush=True)
+        log_to_json("INFO", "Main", msg)
+        set_state(is_connecting=True, last_check_message=f"正在并发检测 {len(to_test_ids)} 个节点可用性...")
+
+        tested_results = test_multiple_nodes(to_test_ids, target_available=None)
+
+        with lock:
+            if not connection_attempt_lock.locked():
+                is_connecting = False
+            merged = read_nodes()
+        if not connection_attempt_lock.locked():
+            set_state(is_connecting=False)
+
+        available_nodes = [n["id"] for n in merged if n.get("probe_status") == "available"]
+        unavailable_nodes = [n["id"] for n in merged if n.get("probe_status") == "unavailable"]
+        active_node = next((n["id"] for n in merged if n.get("active")), "无")
+
+        status_report = (
+            f"自动检测定时任务完成。检测节点共 {len(tested_results)} 个。 "
+            f"其中【可用节点】{len(available_nodes)} 个；"
+            f"【不可用节点】{len(unavailable_nodes)} 个；"
+            f"当前活动连接节点: {active_node}。"
+        )
+        print(f"[自动检测任务] {status_report}", flush=True)
+        log_to_json("INFO", "Main", status_report)
+
+        connection_enabled = ui_cfg.get("connection_enabled", True)
+        if is_auto_dispatch(ui_cfg) and connection_enabled:
+            reconcile_auto_dispatch(reason="自动检测定时任务完成")
+        elif not active_openvpn_running() and connection_enabled and ui_cfg.get("routing_mode") != "fixed_ip":
+            available_candidates = [n for n in merged if n.get("probe_status") == "available"]
+            available_candidates = apply_routing_filters(available_candidates, ui_cfg)
+            if available_candidates:
+                auto_switch_node()
+
+        try:
+            auto_check_purity(merged)
+        except Exception as exc:
+            print(f"[纯净度] 自动检测异常: {exc}", flush=True)
+
+        valid_nodes_count = len([n for n in merged if n.get("probe_status") == "available"])
+        set_state(
+            last_check_at=time.time(),
+            last_check_message=status_report,
+            valid_nodes=valid_nodes_count,
+        )
+        return status_report
+    finally:
+        with lock:
+            if not connection_attempt_lock.locked():
+                is_connecting = False
         maintenance_lock.release()
 
 def collector_loop() -> None:
@@ -4169,20 +4264,22 @@ def collector_loop() -> None:
         last_collector_heartbeat = now
         ui_cfg = load_ui_config()
         auto_fetch_enabled, fetch_interval = effective_fetch_schedule(ui_cfg)
-        check_due = (next_check_at == 0.0) or (now >= next_check_at)
+        auto_check_enabled, check_interval = effective_check_schedule(ui_cfg)
+
+        check_due = auto_check_enabled and ((next_check_at == 0.0) or (now >= next_check_at))
         fetch_due = auto_fetch_enabled and (next_fetch_at > 0.0) and (now >= next_fetch_at)
 
         if check_due:
             success = False
             try:
-                print("[守护线程] 开始执行节点拉取与可用性检测周期任务...", flush=True)
-                log_to_json("INFO", "Main", "开始执行节点拉取与可用性检测周期任务...")
-                res = maintain_valid_nodes(force=False)
-                if "没有拉取到新节点" not in res:
+                print("[守护线程] 开始执行自动检测定时任务...", flush=True)
+                log_to_json("INFO", "Main", "开始执行自动检测定时任务...")
+                res = check_nodes_pool()
+                if "跳过本次检测" not in res:
                     success = True
-                log_to_json("INFO", "Main", f"周期同步与检测任务完成，结果: {res}")
+                log_to_json("INFO", "Main", f"自动检测任务完成: {res}")
             except Exception as exc:
-                err_msg = f"周期节点同步任务执行异常: {exc}"
+                err_msg = f"自动检测任务执行异常: {exc}"
                 print(f"[错误] {err_msg}", flush=True)
                 log_to_json("ERROR", "Main", err_msg)
                 set_state(last_check_at=time.time(), last_check_message=f"check error: {exc}")
@@ -4192,16 +4289,20 @@ def collector_loop() -> None:
                     next_check_at = finished_at + 30.0
                     next_fetch_at = finished_at + 30.0
                 else:
-                    next_check_at = finished_at + CHECK_INTERVAL_SECONDS
-                    next_fetch_at = finished_at + fetch_interval
+                    next_check_at = finished_at + check_interval
+                    if next_fetch_at <= 0.0:
+                        next_fetch_at = finished_at + fetch_interval
         elif fetch_due:
             success = False
             try:
+                print("[守护线程] 开始执行 VPNGate 节点自动增量同步（生产者）...", flush=True)
+                log_to_json("INFO", "Main", "开始执行 VPNGate 节点自动增量同步...")
                 res = incremental_fetch_nodes()
-                if "没有拉取到新节点" not in res:
+                if "没有拉取到新节点" not in res and "跳过本次增量拉取" not in res:
                     success = True
+                log_to_json("INFO", "Main", f"定期增量同步完成: {res}")
             except Exception as exc:
-                err_msg = f"定期增量拉取任务执行异常: {exc}"
+                err_msg = f"定期增量同步任务执行异常: {exc}"
                 print(f"[增量拉取错误] {err_msg}", flush=True)
                 log_to_json("ERROR", "Main", err_msg)
             finally:
@@ -4219,9 +4320,13 @@ def collector_loop() -> None:
                 next_fetch_at = now_after + fetch_interval
             elif next_fetch_at > now_after + fetch_interval:
                 next_fetch_at = now_after + fetch_interval
-            next_due = min(next_check_at, next_fetch_at)
-        else:
-            next_due = next_check_at
+
+        candidates_due = []
+        if auto_check_enabled:
+            candidates_due.append(next_check_at)
+        if auto_fetch_enabled:
+            candidates_due.append(next_fetch_at)
+        next_due = min(candidates_due) if candidates_due else (now_after + 30.0)
         sleep_time = min(max(5.0, next_due - now_after), 30.0)
         time.sleep(sleep_time)
 
@@ -4903,6 +5008,20 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         self.send_json({"ok": False, "error": "节点探测并发数必须是 1 至 10 之间的整数"}, HTTPStatus.BAD_REQUEST)
                         return
+                auto_check_raw = payload.get("auto_check_enabled")
+                auto_check_value: bool | None = None
+                if auto_check_raw is not None:
+                    auto_check_value = bool(auto_check_raw)
+                check_interval_raw = payload.get("check_interval_minutes")
+                check_interval_value: int | None = None
+                if check_interval_raw is not None:
+                    try:
+                        check_interval_value = int(check_interval_raw)
+                        if not (1 <= check_interval_value <= 120):
+                            raise ValueError()
+                    except (TypeError, ValueError):
+                        self.send_json({"ok": False, "error": "自动检测周期必须是 1 至 120 分钟之间的整数"}, HTTPStatus.BAD_REQUEST)
+                        return
                 auto_fetch_raw = payload.get("auto_fetch_enabled")
                 auto_fetch_value: bool | None = None
                 if auto_fetch_raw is not None:
@@ -4915,7 +5034,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not (1 <= fetch_interval_value <= 120):
                             raise ValueError()
                     except (TypeError, ValueError):
-                        self.send_json({"ok": False, "error": "增量拉取间隔必须是 1 至 120 分钟之间的整数"}, HTTPStatus.BAD_REQUEST)
+                        self.send_json({"ok": False, "error": "增量同步周期必须是 1 至 120 分钟之间的整数"}, HTTPStatus.BAD_REQUEST)
                         return
                 new_proxy_user = str(payload.get("proxy_user") or "").strip()
                 new_proxy_pass = str(payload.get("proxy_pass") or "")
@@ -4964,6 +5083,10 @@ class Handler(BaseHTTPRequestHandler):
                 ui_cfg["routing_ip_type"] = routing_ip_type
                 if probe_concurrency_value is not None:
                     ui_cfg["probe_concurrency"] = probe_concurrency_value
+                if auto_check_value is not None:
+                    ui_cfg["auto_check_enabled"] = auto_check_value
+                if check_interval_value is not None:
+                    ui_cfg["check_interval_minutes"] = check_interval_value
                 if auto_fetch_value is not None:
                     ui_cfg["auto_fetch_enabled"] = auto_fetch_value
                 if fetch_interval_value is not None:
@@ -5118,15 +5241,15 @@ class Handler(BaseHTTPRequestHandler):
                 if maintenance_lock.locked():
                     self.send_json({
                         "ok": True,
-                        "message": "节点维护任务正在运行，国家范围已保存并将在下一轮生效",
+                        "message": "节点同步或检测任务正在运行，国家范围已保存",
                         "running": True,
                         "discovery_countries": discovery_countries,
                     })
                 else:
-                    threading.Thread(target=maintain_valid_nodes, args=(False,), daemon=True).start()
+                    threading.Thread(target=incremental_fetch_nodes, daemon=True).start()
                     self.send_json({
                         "ok": True,
-                        "message": "已在后台启动节点更新流程",
+                        "message": "已在后台启动节点增量同步（作为生产者入池，不触发测活）",
                         "running": True,
                         "discovery_countries": discovery_countries,
                     })

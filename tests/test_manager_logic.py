@@ -779,7 +779,7 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertNotIn("await fetch(", manager.INDEX_HTML)
         self.assertIn('role="dialog" aria-modal="true"', manager.INDEX_HTML)
         self.assertIn('aria-label="关闭网页安全设置"', manager.INDEX_HTML)
-        self.assertIn('class="option-card active" data-value="auto" aria-pressed="true"', manager.INDEX_HTML)
+        self.assertIn('id="switch_auto_dispatch"', manager.INDEX_HTML)
         self.assertNotIn('class="vps-recommend-tab"', manager.INDEX_HTML)
         self.assertNotIn('vps_recommend_modal', manager.INDEX_HTML)
         self.assertNotIn('https://t.me/bajiewankeji', manager.INDEX_HTML)
@@ -1548,9 +1548,9 @@ class ProbeBudgetTests(unittest.TestCase):
         self.assertIn('id="network_status_msg"', manager.INDEX_HTML)
         self.assertIn('function saveNetwork', manager.INDEX_HTML)
         self.assertIn('function openNetworkModal', manager.INDEX_HTML)
-        self.assertIn('class="option-card active" data-value="auto" aria-pressed="true"', manager.INDEX_HTML)
-        self.assertIn('class="option-card" data-value="fixed_region"', manager.INDEX_HTML)
-        self.assertIn('class="option-card" data-value="fixed_ip"', manager.INDEX_HTML)
+        self.assertIn('id="switch_auto_dispatch"', manager.INDEX_HTML)
+        self.assertIn('id="net_auto_fetch_enabled"', manager.INDEX_HTML)
+        self.assertIn('id="net_fetch_interval_minutes"', manager.INDEX_HTML)
         
         # Test stop_active_openvpn does not raise when no active process
         manager.stop_active_openvpn()

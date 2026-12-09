@@ -1742,7 +1742,7 @@
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px;">
         <h3 id="network_modal_title" style="margin: 0; font-size: 17px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
           <svg xmlns="http://www.w3.org/2000/svg" style="width:20px; height:20px; color: var(--primary);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-          节点池治理与出站策略
+          节点池巡检与网关设置
         </h3>
         <button type="button" aria-label="关闭代理设置" onclick="closeNetworkModal()" class="modal-close-btn" style="background: transparent; border: none; padding: 4px; cursor: pointer; color: var(--text-secondary); border-radius: 50%;">
           <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
@@ -1787,65 +1787,6 @@
 
           <div style="font-size: 11px; color: var(--text-secondary); line-height: 1.45; padding: 10px 12px; background: rgba(0, 113, 227, 0.05); border: 1px solid rgba(0, 113, 227, 0.15); border-radius: 10px;">
             🌊 <strong>治理原则</strong>：连接超时/满载的不可用节点将自动剔除并拉黑入刑 30 分钟；所有可用节点基于<strong>“纯净度(25分) + 延迟(25分) + 连通稳定性(30分) + 存活与住宅属性(20分)”</strong>综合排序，生成高分健康池。
-          </div>
-        </div>
-
-        <!-- 【阶段二：代理出站调度策略】 -->
-        <div style="background: var(--bg-surface-subtle); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 16px; margin-bottom: 16px;">
-          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
-            <div style="width: 26px; height: 26px; border-radius: 7px; background: var(--success-tint); border: 1px solid var(--success-border); display: flex; align-items: center; justify-content: center; color: var(--success); font-size: 13px; font-weight: 700;">2</div>
-            <div>
-              <div style="font-size: 14px; font-weight: 600; color: var(--text-primary); letter-spacing: -0.01em;">代理出站调度策略</div>
-              <div style="font-size: 11px; color: var(--text-tertiary);">直接消费排好序的健康节点池，按业务规则挑选出口 IP</div>
-            </div>
-          </div>
-
-          <div style="margin-bottom: 14px;">
-            <input type="hidden" id="net_dispatch_mode" value="auto">
-            <label class="form-label" style="font-size: 12px;">出站调度模式</label>
-            <input type="hidden" id="net_routing_mode" value="auto">
-            <div class="option-group" id="routing_mode_group">
-              <button type="button" class="option-card active" data-value="auto" aria-pressed="true" onclick="setRoutingMode('auto')">
-                <div class="option-card-title">全网最优自愈</div>
-                <div class="option-card-desc">从全部可用节点中优选</div>
-              </button>
-              <button type="button" class="option-card" data-value="fixed_region" aria-pressed="false" onclick="setRoutingMode('fixed_region')">
-                <div class="option-card-title">锁定特定国家</div>
-                <div class="option-card-desc">限定目标国节点池中优选</div>
-              </button>
-              <button type="button" class="option-card" data-value="fixed_ip" aria-pressed="false" onclick="setRoutingMode('fixed_ip')">
-                <div class="option-card-title">锁定固定节点</div>
-                <div class="option-card-desc">绑定单点不漂移</div>
-              </button>
-            </div>
-
-            <div id="net_force_country_group" style="margin-bottom: 12px; display: none;">
-              <label class="form-label" for="net_force_country" style="font-size: 11px;">锁定目标国家地区</label>
-              <select id="net_force_country" class="input-field" style="background: var(--input-bg); border: 1px solid var(--border-color); color: var(--text-primary); outline: none; cursor: pointer; width: 100%; height: 38px; border-radius: 10px; padding: 0 12px; font-size: 13px;">
-                <option value="">正在加载节点国家...</option>
-              </select>
-            </div>
-
-            <label class="form-label" style="font-size: 12px; margin-top: 10px;">出站 IP 属性过滤</label>
-            <input type="hidden" id="net_routing_ip_type" value="all">
-            <div class="option-group" id="routing_ip_type_group">
-              <button type="button" class="option-card active" data-value="all" aria-pressed="true" onclick="setRoutingIpType('all')">
-                <div class="option-card-title">全部 IP</div>
-                <div class="option-card-desc">住宅宽带 + 机房</div>
-              </button>
-              <button type="button" class="option-card" data-value="residential" aria-pressed="false" onclick="setRoutingIpType('residential')">
-                <div class="option-card-title">住宅宽带</div>
-                <div class="option-card-desc">原生家庭出口</div>
-              </button>
-              <button type="button" class="option-card" data-value="hosting" aria-pressed="false" onclick="setRoutingIpType('hosting')">
-                <div class="option-card-title">机房节点</div>
-                <div class="option-card-desc">数据中心 IP</div>
-              </button>
-            </div>
-
-            <div id="net_routing_warning" style="font-size: 11px; color: var(--text-secondary); line-height: 1.45; padding: 8px 12px; background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: 10px; margin-top: 8px;">
-              🎯 <strong>调度原则</strong>：【全网最优】永远优选第一阶段排第一的高分节点出站；若当前节点偶发失效，后台将毫秒级自动切换到同池备用节点自愈。
-            </div>
           </div>
         </div>
 
@@ -4462,9 +4403,9 @@ async function saveNetwork(e) {
   const proxyUser = ($("net_proxy_user").value || "").trim();
   const proxyPass = $("net_proxy_pass").value || "";
   const proxyMode = $("net_proxy_mode").value || "both";
-  const routingMode = $("net_routing_mode").value || "auto";
-  const forceCountry = $("net_force_country").value;
-  const routingIpType = $("net_routing_ip_type").value || "all";
+  const routingMode = ($("net_routing_mode") ? $("net_routing_mode").value : (state && state.routing_mode)) || "auto";
+  const forceCountry = ($("net_force_country") ? $("net_force_country").value : (state && state.force_country)) || "";
+  const routingIpType = ($("net_routing_ip_type") ? $("net_routing_ip_type").value : (state && state.routing_ip_type)) || "all";
   
   function showFormError(msg) {
     errorDivEl.textContent = msg;
@@ -4509,14 +4450,7 @@ async function saveNetwork(e) {
     return;
   }
 
-  if (routingMode === "fixed_region" && !forceCountry) {
-    showFormError("请选择一个要锁定的目标国家");
-    return;
-  }
-  if (routingMode === "fixed_ip" && !(state && (state.active_openvpn_node_id || state.fixed_node_id))) {
-    showFormError("启用固定 IP 前，请先连接一个要锁定的节点");
-    return;
-  }
+  // 出站调度完全由首页筛选栏接管，设置弹窗专注于巡检与基础网关
   
   submitBtn.disabled = true;
   submitBtn.textContent = "正在保存...";

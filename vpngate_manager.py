@@ -662,6 +662,7 @@ def load_ui_config() -> dict[str, Any]:
             "proxy_user": "",
             "proxy_pass": "",
             "proxy_mode": "both",
+            "dispatch_mode": "auto",
         }
         updated = False
         if auth_file.exists():
@@ -673,7 +674,7 @@ def load_ui_config() -> dict[str, Any]:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
                 for key, val in data.items():
                     config[key] = val
-                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "auto_fetch_enabled", "fetch_interval_minutes"]:
+                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "auto_fetch_enabled", "fetch_interval_minutes", "dispatch_mode"]:
                     if key not in data:
                         updated = True
             except Exception:
@@ -731,6 +732,24 @@ def load_ui_config() -> dict[str, Any]:
                 pass
                 
         return config
+
+def normalize_dispatch_mode(value: Any, routing_mode: str = "auto") -> str:
+    raw = str(value or "").strip().lower()
+    if raw in ("manual", "fixed_ip", "fixed"):
+        return "manual"
+    if raw in ("auto", "automatic"):
+        return "auto"
+    if routing_mode == "fixed_ip":
+        return "manual"
+    return "auto"
+
+def is_auto_dispatch(ui_cfg: dict[str, Any] | None = None) -> bool:
+    cfg = load_ui_config() if ui_cfg is None else ui_cfg
+    routing_mode = str(cfg.get("routing_mode") or "auto")
+    if routing_mode == "fixed_ip":
+        return False
+    dispatch_mode = normalize_dispatch_mode(cfg.get("dispatch_mode"), routing_mode)
+    return dispatch_mode == "auto"
 
 def effective_fetch_schedule(ui_cfg: dict[str, Any] | None = None) -> tuple[bool, int]:
     cfg = load_ui_config() if ui_cfg is None else ui_cfg
@@ -892,6 +911,8 @@ def get_state() -> dict[str, Any]:
     state["password_set"] = bool(ui_cfg.get("password"))
     state["proxy_port"] = ui_cfg.get("proxy_port", 7928)
     state["routing_mode"] = ui_cfg.get("routing_mode", "auto")
+    state["dispatch_mode"] = normalize_dispatch_mode(ui_cfg.get("dispatch_mode"), str(ui_cfg.get("routing_mode") or "auto"))
+    state["is_auto_dispatch"] = is_auto_dispatch(ui_cfg)
     state["force_country"] = ui_cfg.get("force_country", "")
     state["routing_ip_type"] = ui_cfg.get("routing_ip_type", "all")
     state["probe_concurrency"] = ui_cfg.get("probe_concurrency", 3)
@@ -2944,6 +2965,8 @@ def start_async_batch_test(node_ids: list[str]) -> dict[str, Any]:
                         "total": len(cleaned_ids),
                         "message": msg,
                     })
+                if not stopped:
+                    reconcile_auto_dispatch(reason="手动批量检测完成")
             except Exception as exc:
                 with batch_test_lock:
                     batch_test_status.update({
@@ -3401,6 +3424,73 @@ def auto_check_purity(nodes: list[dict[str, Any]]) -> int:
     return newly
 
 
+def get_filtered_candidates_pool(nodes: list[dict[str, Any]], ui_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    return apply_routing_filters(nodes, ui_cfg, include_unknown_ip_type=True)
+
+
+def get_top_available_candidate(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+    available = [c for c in candidates if c.get("probe_status") == "available"]
+    if not available:
+        return None
+    purity_cache = load_purity_cache()
+    for c in available:
+        c["composite_score"] = compute_node_composite_score(c, purity_cache=purity_cache)
+
+    def quality_key(n: dict[str, Any]) -> tuple[int, int, int]:
+        score = n.get("composite_score", 0)
+        latency = parse_int(n.get("latency_ms")) or parse_int(n.get("ping")) or 999999
+        speed = parse_int(n.get("speed")) or 0
+        return (-score, latency, -speed)
+
+    sorted_available = sorted(available, key=quality_key)
+    return sorted_available[0]
+
+
+def reconcile_auto_dispatch(reason: str = "检测后自动调度") -> None:
+    """自动调度核心逻辑：
+
+    当系统处于自动调度模式（dispatch_mode == 'auto' 且非 fixed_ip）时，
+    检测（自动定期检测或手动触发）完成后，自动比对筛选池中的节点，
+    并自动将活动连接切换为可用节点排序的第一位。
+    若处于手动调度模式，则不执行自动切换。
+    """
+    ui_cfg = load_ui_config()
+    if not is_auto_dispatch(ui_cfg):
+        return
+    if not ui_cfg.get("connection_enabled", True):
+        return
+
+    with lock:
+        all_nodes = read_nodes()
+        filtered_pool = get_filtered_candidates_pool(all_nodes, ui_cfg)
+
+    top_candidate = get_top_available_candidate(filtered_pool)
+    if not top_candidate:
+        return
+
+    top_id = str(top_candidate.get("id") or "")
+    if not top_id:
+        return
+
+    current_active_id = active_openvpn_node_id if active_openvpn_running() else ""
+    if current_active_id == top_id:
+        return
+
+    msg = (
+        f"[{reason}] 自动调度：当前筛选结果IP池排序第一位可用节点为【{top_id}】"
+        f"（综合分 {top_candidate.get('composite_score')}，延迟 {top_candidate.get('latency_ms')} ms），"
+        f"正在自动切换..."
+    )
+    print(f"[自动调度] {msg}", flush=True)
+    log_to_json("INFO", "Dispatcher", msg)
+    try:
+        connect_node(top_id)
+    except Exception as exc:
+        err_msg = f"自动调度切换至第一位节点【{top_id}】失败: {exc}"
+        print(f"[自动调度错误] {err_msg}", flush=True)
+        log_to_json("WARNING", "Dispatcher", err_msg)
+
+
 def auto_switch_node(attempt: int = 0) -> None:
     if attempt >= 3:
         print("[自动切换] 连续切换失败已达 3 次，停止切换以防止主线程死锁，将在后台重新加载节点...", flush=True)
@@ -3417,8 +3507,8 @@ def auto_switch_node(attempt: int = 0) -> None:
     routing_mode = ui_cfg.get("routing_mode", "auto")
     target_country = ui_cfg.get("force_country", "")
 
-    if routing_mode == "fixed_ip":
-        print("[自动切换] 当前处于固定 IP 模式，不进行自动连接或切换。", flush=True)
+    if routing_mode == "fixed_ip" or not is_auto_dispatch(ui_cfg):
+        print("[自动切换] 当前处于手动调度/固定节点模式，不进行自动连接或切换。", flush=True)
         return
 
     # Find the next best available node
@@ -3897,18 +3987,22 @@ def maintain_valid_nodes(force: bool = False) -> str:
             log_to_json("ERROR", "VPN", msg)
             set_state(last_check_message=msg)
         else:
-            # Test remaining non-active, non-fresh-available nodes from the pool
+            # Test remaining nodes strictly from the filtered result IP pool
             with lock:
                 current_nodes = read_nodes()
+                filtered_pool = get_filtered_candidates_pool(current_nodes, ui_cfg)
+                now_ts = time.time()
                 to_test = [
-                    n for n in current_nodes
+                    n for n in filtered_pool
                     if not n.get("active")
                     and n.get("id") not in initial_tested_ids
-                    and n.get("probe_status") != "available"
+                    and (
+                        n.get("probe_status") != "available"
+                        or (now_ts - float(n.get("probed_at", 0) or 0) > 300)
+                    )
                 ]
-                to_test = apply_routing_filters(to_test, ui_cfg, include_unknown_ip_type=True)
                 to_test.sort(key=probe_priority_key)
-                to_test_ids = [n["id"] for n in to_test]
+                to_test_ids = [n["id"] for n in to_test if n.get("id")]
 
             msg = f"开始对列表中所有候选节点进行周期连通性与延迟测试，待检测节点共 {len(to_test_ids)} 个"
             print(f"[周期检测] {msg}", flush=True)
@@ -3942,18 +4036,15 @@ def maintain_valid_nodes(force: bool = False) -> str:
             print(warn_msg, flush=True)
             log_to_json("WARNING", "Main", warn_msg)
 
-        if not active_openvpn_running():
-            ui_cfg = load_ui_config()
-            connection_enabled = ui_cfg.get("connection_enabled", True)
-            if connection_enabled:
-                routing_mode = ui_cfg.get("routing_mode", "auto")
-
-                if routing_mode != "fixed_ip":
-                    available_candidates = [n for n in merged if n.get("probe_status") == "available"]
-                    available_candidates = apply_routing_filters(available_candidates, ui_cfg)
-
-                    if available_candidates:
-                        auto_switch_node()
+        ui_cfg = load_ui_config()
+        connection_enabled = ui_cfg.get("connection_enabled", True)
+        if is_auto_dispatch(ui_cfg) and connection_enabled:
+            reconcile_auto_dispatch(reason="自动定期检测完成")
+        elif not active_openvpn_running() and connection_enabled and ui_cfg.get("routing_mode") != "fixed_ip":
+            available_candidates = [n for n in merged if n.get("probe_status") == "available"]
+            available_candidates = apply_routing_filters(available_candidates, ui_cfg)
+            if available_candidates:
+                auto_switch_node()
 
         # Background purity sweep: warm up scores for available nodes so
         # the panel shows them and purity-first failover never has to
@@ -4865,8 +4956,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "启用固定 IP 前，请先连接一个要锁定的节点"}, HTTPStatus.BAD_REQUEST)
                     return
                 
+                dispatch_mode = normalize_dispatch_mode(payload.get("dispatch_mode"), routing_mode)
                 ui_cfg["proxy_port"] = new_proxy_port_int
                 ui_cfg["routing_mode"] = routing_mode
+                ui_cfg["dispatch_mode"] = dispatch_mode
                 ui_cfg["force_country"] = force_country
                 ui_cfg["routing_ip_type"] = routing_ip_type
                 if probe_concurrency_value is not None:
@@ -4917,6 +5010,8 @@ class Handler(BaseHTTPRequestHandler):
                     
                     schedule_delayed_restart(2.0, "代理出站端口变更")
                 else:
+                    if is_auto_dispatch(ui_cfg):
+                        threading.Thread(target=reconcile_auto_dispatch, args=("网络设置更新",), daemon=True).start()
                     message = policy_message or "配置更新成功，已即时生效！"
                     self.send_json({"ok": True, "restart_needed": False, "message": message})
             except Exception as exc:
@@ -4947,7 +5042,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "启用固定 IP 前，请先连接一个要锁定的节点"}, HTTPStatus.BAD_REQUEST)
                     return
 
+                dispatch_mode = normalize_dispatch_mode(payload.get("dispatch_mode"), routing_mode)
                 ui_cfg["routing_mode"] = routing_mode
+                ui_cfg["dispatch_mode"] = dispatch_mode
                 ui_cfg["force_country"] = force_country
                 ui_cfg["routing_ip_type"] = routing_ip_type
                 ui_cfg["fav_fail_fallback"] = fav_fail_fallback
@@ -4961,6 +5058,8 @@ class Handler(BaseHTTPRequestHandler):
                     write_json(auth_file, ui_cfg)
 
                 policy_message = enforce_active_node_allowed_by_routing(ui_cfg, "出站路由配置已更新")
+                if is_auto_dispatch(ui_cfg):
+                    threading.Thread(target=reconcile_auto_dispatch, args=("出站路由配置更新",), daemon=True).start()
                 
                 self.send_json({"ok": True, "message": policy_message or "出站路由配置更新成功，已即时生效！"})
             except Exception as exc:
@@ -5113,6 +5212,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "delegated_async": True, **status_info})
                     return
                 tested_nodes = test_multiple_nodes(node_ids, priority=True)
+                threading.Thread(target=reconcile_auto_dispatch, args=("手动批量检测完成",), daemon=True).start()
                 self.send_json({"ok": True, "nodes": tested_nodes})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -5244,6 +5344,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "节点 ID 不能为空"}, HTTPStatus.BAD_REQUEST)
                     return
                 updated_node = test_node_by_id(node_id, priority=True)
+                if updated_node.get("probe_status") == "available":
+                    threading.Thread(target=reconcile_auto_dispatch, args=(f"单节点检测完成({node_id})",), daemon=True).start()
                 self.send_json({"ok": True, "node": updated_node})
             except RuntimeError as exc:
                 status = HTTPStatus.CONFLICT if "正在检测中" in str(exc) else HTTPStatus.INTERNAL_SERVER_ERROR

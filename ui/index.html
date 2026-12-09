@@ -1698,16 +1698,29 @@
           </div>
 
           <div style="margin-bottom: 14px;">
-            <label class="form-label" style="font-size: 12px;">出站调度模式</label>
+            <label class="form-label" style="font-size: 12px;">调度系统模式</label>
+            <input type="hidden" id="net_dispatch_mode" value="auto">
+            <div class="option-group" id="dispatch_mode_group" style="margin-bottom: 12px;">
+              <button type="button" class="option-card active" data-value="auto" aria-pressed="true" onclick="setDispatchMode('auto')">
+                <div class="option-card-title">🤖 自动调度</div>
+                <div class="option-card-desc">自动检测筛选IP池，检测后自动切至排序第1位</div>
+              </button>
+              <button type="button" class="option-card" data-value="manual" aria-pressed="false" onclick="setDispatchMode('manual')">
+                <div class="option-card-title">👤 手动调度</div>
+                <div class="option-card-desc">手动选定节点，检测后不自动切换</div>
+              </button>
+            </div>
+
+            <label class="form-label" style="font-size: 12px;">出站候选筛选池范围</label>
             <input type="hidden" id="net_routing_mode" value="auto">
             <div class="option-group" id="routing_mode_group">
               <button type="button" class="option-card active" data-value="auto" aria-pressed="true" onclick="setRoutingMode('auto')">
-                <div class="option-card-title">全网最优自愈</div>
-                <div class="option-card-desc">自动选池中 Top 1</div>
+                <div class="option-card-title">全网筛选池</div>
+                <div class="option-card-desc">从全部可用节点中优选</div>
               </button>
               <button type="button" class="option-card" data-value="fixed_region" aria-pressed="false" onclick="setRoutingMode('fixed_region')">
-                <div class="option-card-title">锁定特定国家</div>
-                <div class="option-card-desc">选目标国最高分</div>
+                <div class="option-card-title">指定国家筛选池</div>
+                <div class="option-card-desc">限定目标国节点池中优选</div>
               </button>
               <button type="button" class="option-card" data-value="fixed_ip" aria-pressed="false" onclick="setRoutingMode('fixed_ip')">
                 <div class="option-card-title">锁定固定节点</div>
@@ -2736,7 +2749,11 @@ function render(){
   const statusMessage = state.last_check_message || "";
   const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${esc(activeNode.id)})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
   const localProxy = state.local_proxy || `http://127.0.0.1:${state.proxy_port || 7928}`;
-  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
+  const isAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
+  const dispatchBadge = isAuto
+    ? `<span class="badge available" style="margin-left:6px; padding:2px 6px;" title="自动调度系统：检测（自动/手动）后自动切换可用节点的排序第一位">🤖 自动调度</span>`
+    : `<span class="badge" style="margin-left:6px; padding:2px 6px; background: rgba(148, 163, 184, 0.15); color: var(--text-secondary);" title="手动调度系统：手动选定节点，检测后不自动切换">👤 手动调度</span>`;
+  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 调度模式：${dispatchBadge} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
   
   // Update proxy test status card based on background checks
   const pBadge = $("proxy_status_badge");
@@ -3748,8 +3765,22 @@ async function toggleFavRouting() {
   }
 }
 
+function setDispatchMode(value) {
+  selectOptionCard('dispatch_mode', value);
+}
+
 function selectOptionCard(groupName, value) {
-  if (groupName === 'routing_mode') {
+  if (groupName === 'dispatch_mode') {
+    const input = $("net_dispatch_mode");
+    if (input) input.value = value;
+    const cards = document.querySelectorAll("#dispatch_mode_group .option-card");
+    cards.forEach(card => {
+      const selected = card.getAttribute("data-value") === value;
+      card.setAttribute("aria-pressed", selected ? "true" : "false");
+      if (selected) card.classList.add("active");
+      else card.classList.remove("active");
+    });
+  } else if (groupName === 'routing_mode') {
     const input = $("net_routing_mode");
     if (input) input.value = value;
     
@@ -4015,7 +4046,9 @@ function openNetworkModal() {
     selectOptionCard('proxy_mode', state.proxy_mode || "both");
     const mode = state.routing_mode || "auto";
     const ipType = state.routing_ip_type || "all";
+    const dispMode = state.dispatch_mode || (mode === "fixed_ip" ? "manual" : "auto");
     
+    selectOptionCard('dispatch_mode', dispMode);
     selectOptionCard('routing_mode', mode);
     selectOptionCard('routing_ip_type', ipType);
   }
@@ -4135,6 +4168,7 @@ async function saveNetwork(e) {
         proxy_user: proxyUser,
         proxy_pass: proxyPass,
         proxy_mode: proxyMode,
+        dispatch_mode: ($("net_dispatch_mode") ? $("net_dispatch_mode").value : (routingMode === "fixed_ip" ? "manual" : "auto")),
         routing_mode: routingMode,
         force_country: forceCountry,
         routing_ip_type: routingIpType

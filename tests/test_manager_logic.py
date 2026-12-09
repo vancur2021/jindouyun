@@ -2169,5 +2169,163 @@ assert.strictEqual(elements.btn_reset_filters.style.display, 'none');
         self.assertEqual("available", stored["rel-1"]["probe_status"])
         self.assertEqual("newly-revived", stored["rel-1"]["probe_message"])
 
+    def test_dispatch_mode_normalization_and_detection(self) -> None:
+        self.assertEqual("manual", manager.normalize_dispatch_mode("manual"))
+        self.assertEqual("manual", manager.normalize_dispatch_mode("fixed_ip"))
+        self.assertEqual("auto", manager.normalize_dispatch_mode("auto"))
+        self.assertEqual("manual", manager.normalize_dispatch_mode("", routing_mode="fixed_ip"))
+        self.assertEqual("auto", manager.normalize_dispatch_mode("", routing_mode="auto"))
+        
+        self.assertFalse(manager.is_auto_dispatch({"dispatch_mode": "manual", "routing_mode": "auto"}))
+        self.assertFalse(manager.is_auto_dispatch({"dispatch_mode": "auto", "routing_mode": "fixed_ip"}))
+        self.assertTrue(manager.is_auto_dispatch({"dispatch_mode": "auto", "routing_mode": "auto"}))
+        self.assertTrue(manager.is_auto_dispatch({"dispatch_mode": "auto", "routing_mode": "fixed_region"}))
+
+    def test_manual_dispatch_does_not_auto_switch_on_probe_complete(self) -> None:
+        nodes = [
+            {"id": "node-active", "ip": "1.1.1.1", "country": "JP", "country_short": "JP", "active": True, "probe_status": "available", "composite_score": 50, "latency_ms": 100},
+            {"id": "node-best", "ip": "2.2.2.2", "country": "JP", "country_short": "JP", "active": False, "probe_status": "available", "composite_score": 95, "latency_ms": 20},
+        ]
+        manager.write_json(manager.NODES_FILE, nodes)
+        manager.active_openvpn_node_id = "node-active"
+        ui_auth = manager.DATA_DIR / "ui_auth.json"
+        manager.write_json(ui_auth, {"dispatch_mode": "manual", "routing_mode": "auto", "connection_enabled": True})
+        
+        with mock.patch.object(manager, "active_openvpn_running", return_value=True), \
+             mock.patch.object(manager, "connect_node") as mock_connect:
+            manager.reconcile_auto_dispatch(reason="测试手动模式")
+            mock_connect.assert_not_called()
+
+    def test_auto_dispatch_switches_to_top_ranked_available_node_in_filtered_pool(self) -> None:
+        nodes = [
+            {"id": "node-active", "ip": "1.1.1.1", "country": "JP", "country_short": "JP", "active": True, "probe_status": "available", "composite_score": 60, "latency_ms": 90},
+            {"id": "node-best-jp", "ip": "2.2.2.2", "country": "JP", "country_short": "JP", "active": False, "probe_status": "available", "composite_score": 98, "latency_ms": 15},
+            {"id": "node-best-us", "ip": "3.3.3.3", "country": "US", "country_short": "US", "active": False, "probe_status": "available", "composite_score": 99, "latency_ms": 10},
+        ]
+        manager.write_json(manager.NODES_FILE, nodes)
+        manager.active_openvpn_node_id = "node-active"
+        ui_auth = manager.DATA_DIR / "ui_auth.json"
+        # 过滤国家为 JP，自动调度模式
+        manager.write_json(ui_auth, {"dispatch_mode": "auto", "routing_mode": "fixed_region", "force_country": "JP", "connection_enabled": True})
+        
+        with mock.patch.object(manager, "active_openvpn_running", return_value=True), \
+             mock.patch.object(manager, "connect_node") as mock_connect:
+            manager.reconcile_auto_dispatch(reason="自动调度测试")
+            # 必须自动切换到筛选池（JP）中排序第1位的 node-best-jp，而不是未被选中的 US 节点
+            mock_connect.assert_called_once_with("node-best-jp")
+
+    def test_auto_dispatch_skips_switch_if_already_connected_to_top_node(self) -> None:
+        nodes = [
+            {"id": "node-best-jp", "ip": "2.2.2.2", "country": "JP", "country_short": "JP", "active": True, "probe_status": "available", "composite_score": 98, "latency_ms": 15},
+            {"id": "node-second", "ip": "1.1.1.1", "country": "JP", "country_short": "JP", "active": False, "probe_status": "available", "composite_score": 60, "latency_ms": 90},
+        ]
+        manager.write_json(manager.NODES_FILE, nodes)
+        manager.active_openvpn_node_id = "node-best-jp"
+        ui_auth = manager.DATA_DIR / "ui_auth.json"
+        manager.write_json(ui_auth, {"dispatch_mode": "auto", "routing_mode": "auto", "connection_enabled": True})
+        
+        with mock.patch.object(manager, "active_openvpn_running", return_value=True), \
+             mock.patch.object(manager, "connect_node") as mock_connect:
+            manager.reconcile_auto_dispatch(reason="已经是第一位测试")
+            mock_connect.assert_not_called()
+
+    def test_maintain_valid_nodes_probes_only_filtered_result_pool(self) -> None:
+        # 节点包括 JP 和 US，但配置为锁定 JP
+        nodes = [
+            {"id": "jp-1", "ip": "198.51.100.11", "country": "Japan", "country_short": "JP", "active": False, "probe_status": "not_checked"},
+            {"id": "us-1", "ip": "198.51.100.12", "country": "United States", "country_short": "US", "active": False, "probe_status": "not_checked"},
+        ]
+        manager.write_json(manager.NODES_FILE, nodes)
+        ui_auth = manager.DATA_DIR / "ui_auth.json"
+        manager.write_json(ui_auth, {
+            "dispatch_mode": "auto",
+            "routing_mode": "fixed_region",
+            "force_country": "JP",
+            "connection_enabled": False, # 不自动连，只看检测范围
+        })
+        
+        tested_target_ids = []
+        def fake_test_multiple(node_ids, **kwargs):
+            tested_target_ids.extend(node_ids)
+            return [{"id": nid, "probe_status": "available", "composite_score": 80} for nid in node_ids]
+
+        with mock.patch.object(manager, "fetch_candidates", return_value=[]), \
+             mock.patch.object(manager, "test_multiple_nodes", side_effect=fake_test_multiple):
+            res = manager.maintain_valid_nodes(force=True)
+            self.assertEqual("没有拉取到新节点", res)
+
+    def test_maintain_valid_nodes_probes_strictly_filtered_result_ip_pool_with_candidates(self) -> None:
+        # 现有池里有 JP 节点与 US 节点，新拉取的也是 JP 与 US
+        current = [
+            {"id": "jp-existing", "ip": "198.51.100.11", "country": "Japan", "country_short": "JP", "active": False, "probe_status": "not_checked"},
+            {"id": "us-existing", "ip": "198.51.100.12", "country": "United States", "country_short": "US", "active": False, "probe_status": "not_checked"},
+        ]
+        manager.write_json(manager.NODES_FILE, current)
+        ui_auth = manager.DATA_DIR / "ui_auth.json"
+        manager.write_json(ui_auth, {
+            "dispatch_mode": "auto",
+            "routing_mode": "fixed_region",
+            "force_country": "JP",
+            "connection_enabled": False,
+        })
+        
+        candidates = [
+            {"id": "jp-new", "ip": "198.51.100.13", "country": "Japan", "country_short": "JP", "config_file": str(manager.CONFIG_DIR / "jp-new.ovpn")},
+            {"id": "us-new", "ip": "198.51.100.14", "country": "United States", "country_short": "US", "config_file": str(manager.CONFIG_DIR / "us-new.ovpn")},
+        ]
+        
+        probed_node_ids = []
+        def fake_test_multiple(node_ids, **kwargs):
+            probed_node_ids.extend(node_ids)
+            return [{"id": nid, "probe_status": "available", "composite_score": 85} for nid in node_ids]
+
+        with mock.patch.object(manager, "fetch_candidates", return_value=candidates), \
+             mock.patch.object(manager, "test_multiple_nodes", side_effect=fake_test_multiple), \
+             mock.patch.object(manager, "_sync_pool_config_files"):
+            manager.maintain_valid_nodes(force=True)
+            
+        # 验证探测的节点列表：必须全都是 JP 节点，绝对不能探测 US 节点！
+        self.assertTrue(len(probed_node_ids) > 0)
+        for nid in probed_node_ids:
+            self.assertTrue(nid.startswith("jp-"), f"Node {nid} is not JP but was probed!")
+
+    def test_manual_and_auto_dispatch_contrast_on_test_node(self) -> None:
+        nodes = [
+            {"id": "node-A", "ip": "1.1.1.1", "country": "JP", "country_short": "JP", "active": True, "probe_status": "available", "composite_score": 60, "latency_ms": 100},
+            {"id": "node-B", "ip": "2.2.2.2", "country": "JP", "country_short": "JP", "active": False, "probe_status": "not_checked", "composite_score": 0, "latency_ms": 0},
+        ]
+        manager.write_json(manager.NODES_FILE, nodes)
+        manager.active_openvpn_node_id = "node-A"
+        ui_auth = manager.DATA_DIR / "ui_auth.json"
+        
+        # Case 1: auto 模式，node-B 被测为 available (95分, 20ms)，第一位切到 node-B
+        manager.write_json(ui_auth, {"dispatch_mode": "auto", "routing_mode": "auto", "connection_enabled": True})
+        def fake_test_single_auto(nid, **kwargs):
+            with manager.lock:
+                cur = manager.read_nodes()
+                for n in cur:
+                    if n["id"] == nid:
+                        n["probe_status"] = "available"
+                        n["composite_score"] = 95
+                        n["latency_ms"] = 20
+                manager.write_json(manager.NODES_FILE, cur)
+            return {"id": nid, "probe_status": "available", "composite_score": 95, "latency_ms": 20}
+
+        with mock.patch.object(manager, "active_openvpn_running", return_value=True), \
+             mock.patch.object(manager, "test_node_by_id", side_effect=fake_test_single_auto), \
+             mock.patch.object(manager, "connect_node") as mock_connect:
+            # 模拟测试 node-B 并触发调度
+            updated = manager.test_node_by_id("node-B")
+            self.assertEqual("available", updated["probe_status"])
+            manager.reconcile_auto_dispatch(reason="测试单点")
+            mock_connect.assert_called_once_with("node-B")
+
+        # Case 2: manual 模式，node-B 同样被测为 available，但绝不切
+        manager.write_json(ui_auth, {"dispatch_mode": "manual", "routing_mode": "auto", "connection_enabled": True})
+        with mock.patch.object(manager, "active_openvpn_running", return_value=True), \
+             mock.patch.object(manager, "connect_node") as mock_connect_manual:
+            manager.reconcile_auto_dispatch(reason="测试手动模式")
+            mock_connect_manual.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

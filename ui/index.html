@@ -4343,33 +4343,23 @@ function openNetworkModal() {
     submitBtn.disabled = false;
     submitBtn.textContent = "保存修改";
   }
-  $("network_form").reset();
+  const form = $("network_form");
+  if (form) form.reset();
   
   if (state) {
-    $("net_proxy_port").value = state.proxy_port || 7928;
-    $("net_probe_concurrency").value = state.probe_concurrency || 3;
+    if ($("net_proxy_port")) $("net_proxy_port").value = state.proxy_port || 7928;
+    if ($("net_probe_concurrency")) $("net_probe_concurrency").value = state.probe_concurrency || 3;
     if ($("net_auto_fetch_enabled")) $("net_auto_fetch_enabled").checked = state.auto_fetch_enabled !== false;
     if ($("net_fetch_interval_minutes")) $("net_fetch_interval_minutes").value = state.fetch_interval_minutes || 10;
-    $("net_proxy_user").value = state.proxy_user || "";
-    $("net_proxy_pass").value = "";
+    if ($("net_proxy_user")) $("net_proxy_user").value = state.proxy_user || "";
+    if ($("net_proxy_pass")) $("net_proxy_pass").value = "";
     selectOptionCard('proxy_mode', state.proxy_mode || "both");
-    const mode = state.routing_mode || "auto";
-    const ipType = state.routing_ip_type || "all";
-    const dispMode = state.dispatch_mode || (mode === "fixed_ip" ? "manual" : "auto");
-    
-    selectOptionCard('dispatch_mode', dispMode);
-    selectOptionCard('routing_mode', mode);
-    selectOptionCard('routing_ip_type', ipType);
   }
   
-  populateRoutingCountries();
-  if (state && state.force_country) {
-    $("net_force_country").value = state.force_country;
-  }
   showModal("network_modal", "#net_proxy_port");
   const modalContent = $("network_modal") ? $("network_modal").querySelector(".modal-content") : null;
   if (modalContent) modalContent.scrollTop = 0;
-  $("admin_dropdown").style.display = "none";
+  if ($("admin_dropdown")) $("admin_dropdown").style.display = "none";
 }
 
 function closeNetworkModal() {

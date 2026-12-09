@@ -487,6 +487,60 @@
       margin-bottom: 16px;
     }
 
+    .progress-capsule {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 38px;
+      padding: 0 14px;
+      border-radius: 980px;
+      background: rgba(0, 113, 227, 0.08);
+      border: 1px solid rgba(0, 113, 227, 0.22);
+      color: var(--primary);
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      user-select: none;
+      white-space: nowrap;
+      animation: modalFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .progress-capsule.success {
+      background: rgba(52, 199, 89, 0.1);
+      border-color: rgba(52, 199, 89, 0.25);
+      color: var(--success);
+    }
+
+    .progress-capsule.stopping {
+      background: rgba(255, 69, 58, 0.1);
+      border-color: rgba(255, 69, 58, 0.25);
+      color: var(--danger);
+    }
+
+    .progress-capsule-track {
+      width: 44px;
+      height: 4px;
+      background: rgba(0, 113, 227, 0.18);
+      border-radius: 980px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .progress-capsule.stopping .progress-capsule-track {
+      background: rgba(255, 69, 58, 0.18);
+    }
+
+    .progress-capsule-fill {
+      height: 100%;
+      background: var(--primary);
+      border-radius: 980px;
+      transition: width 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .progress-capsule.stopping .progress-capsule-fill {
+      background: var(--danger);
+    }
+
     .toolbar select,
     .toolbar > input,
     .input-field {
@@ -1352,6 +1406,10 @@
       .toolbar input[type="text"] {
         grid-column: 1 / -1;
       }
+      .progress-capsule {
+        grid-column: 1 / -1;
+        justify-content: center;
+      }
       .toolbar select {
         width: 100%;
         min-width: 0;
@@ -1609,8 +1667,6 @@
         <span class="apple-switch-slider"></span>
       </label>
     </div>
-    <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestAll()" style="height: 42px;">全部检测</button>
-    <span id="batch_test_status" style="font-size: 13px; color: var(--text-secondary); align-self: center;"></span>
     <button id="btn_batch_purity" class="toolbar-btn" type="button" onclick="batchPurityCurrentPage()" style="height: 42px; gap: 6px;">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M12 2l8 3v6c0 5-3.5 9.5-8 11-4.5-1.5-8-6-8-11V5l8-3z" />
@@ -1618,7 +1674,14 @@
       </svg>
       检测纯净度
     </button>
-    <span id="purity_status" style="font-size: 13px; color: var(--text-secondary); align-self: center;"></span>
+    <span id="purity_status" class="progress-capsule" style="display: none;"></span>
+    <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestAll()" style="height: 42px; gap: 6px;">
+      <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+      </svg>
+      全部检测
+    </button>
+    <span id="batch_test_status" class="progress-capsule" style="display: none;"></span>
     <button id="btn_favorites" class="toolbar-btn" type="button" onclick="toggleFavoritesView()" style="margin-left: auto; height: 42px; gap: 6px;">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.907c.961 0 1.371 1.24.588 1.81l-3.97 2.883a1 1 0 00-.364 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.971-2.883a1 1 0 00-1.175 0l-3.97 2.883c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.364-1.118l-3.97-2.883c-.783-.57-.372-1.81.588-1.81h4.906a1 1 0 00.951-.69l1.519-4.674z" />
@@ -2960,15 +3023,12 @@ function render(){
   $("btn_next_page").disabled = currentPage === totalPages;
   $("btn_last_page").disabled = currentPage === totalPages;
 
-  const batchBtn = $("btn_batch_test");
-  const batchStatusEl = $("batch_test_status");
   if (state && state.batch_test_running) {
     batchTesting = true;
-    if (batchBtn) batchBtn.textContent = "停止检测";
-    if (batchStatusEl && state.batch_test_message) batchStatusEl.textContent = state.batch_test_message;
+    updateBatchTestProgressUi(true, state.batch_test_done, state.batch_test_total, state.batch_test_message);
   } else if (batchTesting && !batchTestPollInterval) {
     batchTesting = false;
-    if (batchBtn) batchBtn.textContent = "全部检测";
+    updateBatchTestProgressUi(false, 0, 0, "");
   }
   updateResetFiltersButton();
 }
@@ -3061,12 +3121,35 @@ function purityCellHtml(n) {
 async function batchPurityCurrentPage(){
   const btn = $("btn_batch_purity");
   const statusEl = $("purity_status");
-  const btnHtml = btn ? btn.innerHTML : "";
-  if (batchPurityRunning) { batchPurityStopRequested = true; if (statusEl) statusEl.textContent = "正在停止…"; return; }
+  const defaultBtnHtml = `
+    <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+      <path stroke-linecap="round" stroke-linejoin="round" d="M12 2l8 3v6c0 5-3.5 9.5-8 11-4.5-1.5-8-6-8-11V5l8-3z" />
+      <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4" />
+    </svg>
+    检测纯净度
+  `;
+  if (batchPurityRunning) {
+    batchPurityStopRequested = true;
+    if (statusEl) {
+      statusEl.className = "progress-capsule stopping";
+      statusEl.innerHTML = `<span class="badge-pulse" style="width: 7px; height: 7px; background: var(--danger);"></span><span>正在停止…</span>`;
+    }
+    return;
+  }
   const targets = currentPageNodes.filter(n => n && !(n.purity && typeof n.purity === "object" && !n.purity.error)).map(n => n.id);
   if (!targets.length) { alert("本页节点都已有纯净度结果（未测的才会检测）。"); return; }
   batchPurityRunning = true; batchPurityStopRequested = false;
-  if (btn) { btn.textContent = "停止检测"; }
+  if (btn) {
+    btn.innerHTML = `
+      <svg xmlns="http://www.w3.org/2000/svg" style="width:13px; height:13px; color: var(--danger);" fill="currentColor" viewBox="0 0 24 24">
+        <rect x="5" y="5" width="14" height="14" rx="2" />
+      </svg>
+      停止检测
+    `;
+    btn.style.borderColor = "rgba(255, 69, 58, 0.35)";
+    btn.style.color = "var(--danger)";
+    btn.style.background = "rgba(255, 69, 58, 0.08)";
+  }
   let done = 0;
   let quotaHit = false;
   try {
@@ -3075,7 +3158,14 @@ async function batchPurityCurrentPage(){
       const chunk = targets.slice(i, i + 5);
       chunk.forEach(id => purityCheckingIds.add(id));
       render();
-      if (statusEl) statusEl.textContent = `纯净度检测中 ${done + 1}-${Math.min(done + chunk.length, targets.length)} / ${targets.length}…`;
+      if (statusEl) {
+        statusEl.className = "progress-capsule";
+        statusEl.style.display = "inline-flex";
+        statusEl.innerHTML = `
+          <span class="badge-pulse" style="width: 7px; height: 7px; background: var(--primary);"></span>
+          <span>纯净度 <strong style="font-weight: 700; font-feature-settings: 'tnum';">${done}</strong> / ${targets.length}</span>
+        `;
+      }
       const response = await fetchWithTimeout("./api/check_purity", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3090,21 +3180,52 @@ async function batchPurityCurrentPage(){
       });
       done += chunk.length;
       chunk.forEach(id => purityCheckingIds.delete(id));
-      if (statusEl) statusEl.textContent = `已测 ${done}/${targets.length}`;
+      if (statusEl) {
+        statusEl.className = "progress-capsule";
+        statusEl.style.display = "inline-flex";
+        statusEl.innerHTML = `
+          <span class="badge-pulse" style="width: 7px; height: 7px; background: var(--primary);"></span>
+          <span>纯净度 <strong style="font-weight: 700; font-feature-settings: 'tnum';">${done}</strong> / ${targets.length}</span>
+        `;
+      }
       render();
       if (quotaHit) break;
     }
     if (statusEl) {
-      if (quotaHit) statusEl.textContent = `今日免费额度用完（100次/天），已测 ${done}/${targets.length}，结果已缓存`;
-      else statusEl.textContent = batchPurityStopRequested ? `已停止，已测 ${done}/${targets.length}` : `完成，已测 ${done}/${targets.length}`;
+      statusEl.className = "progress-capsule success";
+      statusEl.style.display = "inline-flex";
+      const doneMsg = quotaHit ? `额度用完 (${done}/${targets.length})` : (batchPurityStopRequested ? `已停止 (${done}/${targets.length})` : `已完成 (${done}/${targets.length})`);
+      statusEl.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px; color: var(--success);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+        </svg>
+        <span>${doneMsg}</span>
+      `;
+      setTimeout(() => {
+        statusEl.style.display = "none";
+        statusEl.innerHTML = "";
+      }, 3500);
     }
   } catch (e) {
     alert("纯净度检测失败: " + (e.message || "未知错误"));
-    if (statusEl) statusEl.textContent = `失败，已测 ${done}/${targets.length}`;
+    if (statusEl) {
+      statusEl.className = "progress-capsule stopping";
+      statusEl.style.display = "inline-flex";
+      statusEl.innerHTML = `<span>失败 (${done}/${targets.length})</span>`;
+      setTimeout(() => {
+        statusEl.style.display = "none";
+        statusEl.innerHTML = "";
+      }, 3500);
+    }
   } finally {
     targets.forEach(id => purityCheckingIds.delete(id));
     batchPurityRunning = false; batchPurityStopRequested = false;
-    if (btn) btn.innerHTML = btnHtml;
+    if (btn) {
+      btn.innerHTML = defaultBtnHtml;
+      btn.style.borderColor = "";
+      btn.style.color = "";
+      btn.style.background = "";
+    }
     render();
   }
 }
@@ -3342,28 +3463,94 @@ let batchStopRequested = false;
 let batchTestPollInterval = null;
 let batchTestPollInFlight = false;
 
+function updateBatchTestProgressUi(running, done, total, message) {
+  const btn = $("btn_batch_test");
+  const statusEl = $("batch_test_status");
+  if (!statusEl) return;
+
+  if (running) {
+    if (statusEl._fadeTimeout) {
+      clearTimeout(statusEl._fadeTimeout);
+      statusEl._fadeTimeout = null;
+    }
+    const d = parseInt(done, 10) || 0;
+    const t = parseInt(total, 10) || 0;
+    const pct = t > 0 ? Math.min(100, Math.round((d / t) * 100)) : 0;
+    const isStopping = Boolean(batchStopRequested || (message && message.includes("停止")));
+
+    statusEl.className = isStopping ? "progress-capsule stopping" : "progress-capsule";
+    statusEl.style.display = "inline-flex";
+    statusEl.innerHTML = `
+      <span class="badge-pulse" style="width: 7px; height: 7px; ${isStopping ? 'background: var(--danger);' : 'background: var(--primary);'}"></span>
+      <span>${isStopping ? '正在停止' : '正在并发检测'} <strong style="font-weight: 700; font-feature-settings: 'tnum';">${d}</strong> / ${t}</span>
+      ${t > 0 ? `
+        <div class="progress-capsule-track" title="${pct}%">
+          <div class="progress-capsule-fill" style="width: ${pct}%;"></div>
+        </div>
+        <span style="font-size: 11px; font-weight: 600; font-feature-settings: 'tnum'; opacity: 0.85;">${pct}%</span>
+      ` : ''}
+    `;
+
+    if (btn) {
+      btn.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" style="width:13px; height:13px; color: var(--danger);" fill="currentColor" viewBox="0 0 24 24">
+          <rect x="5" y="5" width="14" height="14" rx="2" />
+        </svg>
+        停止检测
+      `;
+      btn.style.borderColor = "rgba(255, 69, 58, 0.35)";
+      btn.style.color = "var(--danger)";
+      btn.style.background = "rgba(255, 69, 58, 0.08)";
+    }
+  } else {
+    if (btn) {
+      btn.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+        </svg>
+        全部检测
+      `;
+      btn.style.borderColor = "";
+      btn.style.color = "";
+      btn.style.background = "";
+    }
+    if (statusEl.style.display !== "none" && !statusEl._fadeTimeout) {
+      statusEl.className = "progress-capsule success";
+      statusEl.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px; color: var(--success);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+        </svg>
+        <span>检测完成</span>
+      `;
+      statusEl._fadeTimeout = setTimeout(() => {
+        statusEl.style.display = "none";
+        statusEl.innerHTML = "";
+        statusEl._fadeTimeout = null;
+      }, 3500);
+    }
+  }
+}
+
 function startBatchTestPolling() {
   if (batchTestPollInterval) clearInterval(batchTestPollInterval);
   batchTesting = true;
-  const btn = $("btn_batch_test");
-  if (btn) btn.textContent = "停止检测";
+  updateBatchTestProgressUi(true, state ? state.batch_test_done : 0, state ? state.batch_test_total : 0, state ? state.batch_test_message : "");
   batchTestPollInterval = setInterval(async () => {
     if (batchTestPollInFlight || !isPageVisible()) return;
     batchTestPollInFlight = true;
     try {
       const data = await fetchNodesSnapshot();
       applyNodesSnapshot(data);
-      const statusEl = $("batch_test_status");
-      if (statusEl && state.batch_test_message) {
-        statusEl.textContent = state.batch_test_message;
+      if (state && state.batch_test_running) {
+        updateBatchTestProgressUi(true, state.batch_test_done, state.batch_test_total, state.batch_test_message);
       }
-      if (!state.batch_test_running) {
+      if (!state || !state.batch_test_running) {
         clearInterval(batchTestPollInterval);
         batchTestPollInterval = null;
         batchTesting = false;
         batchStopRequested = false;
         isAutoDetecting = false;
-        if (btn) btn.textContent = "全部检测";
+        updateBatchTestProgressUi(false, state ? state.batch_test_done : 0, state ? state.batch_test_total : 0, "");
         updateAutoDetectUI();
         const isAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
         if (isAuto && state.active_openvpn_node_id) {
@@ -3375,7 +3562,7 @@ function startBatchTestPolling() {
       batchTestPollInterval = null;
       batchTesting = false;
       batchStopRequested = false;
-      if (btn) btn.textContent = "全部检测";
+      updateBatchTestProgressUi(false, 0, 0, "");
     } finally {
       batchTestPollInFlight = false;
     }
@@ -3383,11 +3570,9 @@ function startBatchTestPolling() {
 }
 
 async function batchTestAll() {
-  const btn = $("btn_batch_test");
-  const statusEl = $("batch_test_status");
   if (batchTesting || (state && state.batch_test_running)) {
     batchStopRequested = true;
-    if (statusEl) statusEl.textContent = "正在停止…";
+    updateBatchTestProgressUi(true, state ? state.batch_test_done : 0, state ? state.batch_test_total : 0, "正在停止…");
     try {
       await fetchWithTimeout("./api/stop_test_nodes", { method: "POST" }, 10000);
     } catch (_) {}
@@ -3398,8 +3583,7 @@ async function batchTestAll() {
   if (!targets.length) { alert("没有待检测的节点（已连接或已是可用状态的无需重复测）。"); return; }
   batchTesting = true;
   batchStopRequested = false;
-  if (btn) btn.textContent = "停止检测";
-  if (statusEl) statusEl.textContent = `正在启动并发检测 0 / ${targets.length}…`;
+  updateBatchTestProgressUi(true, 0, targets.length, `正在启动并发检测 0 / ${targets.length}…`);
   try {
     const response = await fetchWithTimeout("./api/test_nodes_async", {
       method: "POST",
@@ -3408,16 +3592,14 @@ async function batchTestAll() {
     }, 15000);
     const result = await readJsonResponse(response, "启动批量检测失败");
     if (!result.ok) throw new Error(result.error || "启动批量检测失败");
-    if (statusEl && result.message) statusEl.textContent = result.message;
     const snap = await fetchNodesSnapshot();
     applyNodesSnapshot(snap);
     startBatchTestPolling();
   } catch (e) {
     batchTesting = false;
     batchStopRequested = false;
-    if (btn) btn.textContent = "全部检测";
+    updateBatchTestProgressUi(false, 0, 0, "");
     alert("批量检测失败: " + (e.message || "未知错误"));
-    if (statusEl) statusEl.textContent = "启动失败";
   }
 }
 

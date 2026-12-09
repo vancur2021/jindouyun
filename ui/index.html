@@ -525,67 +525,6 @@
       color: var(--text-primary);
     }
 
-    .dispatch-btn {
-      height: 42px;
-      padding: 0 16px;
-      border-radius: 10px;
-      font-size: 13px;
-      font-weight: 600;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      cursor: pointer;
-      transition: all 0.2s ease;
-      user-select: none;
-    }
-    .dispatch-btn.active {
-      background: rgba(16, 185, 129, 0.15) !important;
-      border: 1px solid rgba(16, 185, 129, 0.4) !important;
-      color: var(--success) !important;
-      box-shadow: 0 0 14px rgba(16, 185, 129, 0.2);
-    }
-    .dispatch-btn.manual {
-      background: var(--bg-surface-subtle) !important;
-      border: 1px solid var(--border-color) !important;
-      color: var(--text-secondary) !important;
-    }
-    .dispatch-btn:hover {
-      transform: translateY(-1px);
-      filter: brightness(1.08);
-    }
-
-    .auto-detect-capsule {
-      height: 42px;
-      padding: 0 14px;
-      border-radius: 10px;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: all 0.2s ease;
-      user-select: none;
-      background: rgba(0, 113, 227, 0.08);
-      border: 1px solid rgba(0, 113, 227, 0.25);
-      color: var(--primary);
-    }
-    .auto-detect-capsule:hover {
-      background: rgba(0, 113, 227, 0.14);
-      border-color: rgba(0, 113, 227, 0.4);
-      transform: translateY(-1px);
-    }
-    .auto-detect-capsule.paused {
-      background: var(--bg-surface-subtle);
-      border-color: var(--border-color);
-      color: var(--text-tertiary);
-    }
-    .auto-detect-capsule.detecting {
-      background: rgba(16, 185, 129, 0.12);
-      border-color: rgba(16, 185, 129, 0.35);
-      color: var(--success);
-    }
-
     .toast-msg {
       pointer-events: auto;
       min-width: 260px;
@@ -1598,14 +1537,6 @@
       <option value="purity">IP纯净度最高</option>
       <option value="uptime">连续在线最久</option>
     </select>
-    <button id="btn_toggle_dispatch" class="dispatch-btn active" type="button" onclick="toggleDispatchMode()" title="点击在【自动调度】与【手动调度】之间切换">
-      <span id="dispatch_icon">🤖</span>
-      <span id="dispatch_label">自动调度: 已开启</span>
-    </button>
-    <div id="auto_detect_capsule" class="auto-detect-capsule" onclick="triggerAutoDetectNow()" title="自动定期检测筛选后的结果IP池并切至第1位；点击可立即触发检测">
-      <span class="badge-pulse" id="auto_detect_pulse" style="background: var(--primary); width: 8px; height: 8px;"></span>
-      <span id="auto_detect_label">⏱️ 03:00 后检测筛选池</span>
-    </div>
     <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestAll()" style="height: 42px;">全部检测</button>
     <span id="batch_test_status" style="font-size: 13px; color: var(--text-secondary); align-self: center;"></span>
     <button id="btn_batch_purity" class="toolbar-btn" type="button" onclick="batchPurityCurrentPage()" style="height: 42px; gap: 6px;">

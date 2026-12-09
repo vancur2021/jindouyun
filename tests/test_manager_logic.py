@@ -1588,5 +1588,586 @@ class ProbeBudgetTests(unittest.TestCase):
         sorted_nodes = manager.sort_all_nodes([n_unavail, n_avail])
         self.assertEqual(n_avail["latency_ms"], sorted_nodes[0]["latency_ms"])
 
+
+class IncrementalPoolProbeAndPrefsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.path_patches = [
+            mock.patch.object(manager, "DATA_DIR", root),
+            mock.patch.object(manager, "CONFIG_DIR", root / "configs"),
+            mock.patch.object(manager, "NODES_FILE", root / "nodes.json"),
+            mock.patch.object(manager, "STATE_FILE", root / "state.json"),
+            mock.patch.object(manager, "AUTH_FILE", root / "auth.txt"),
+            mock.patch.object(manager, "BLACKLIST_FILE", root / "blacklist.json"),
+            mock.patch.object(manager, "PURITY_CACHE_FILE", root / "purity_cache.json"),
+            mock.patch.object(manager.vpn_utils, "DATA_DIR", root),
+            mock.patch.object(manager.vpn_utils, "IP_CACHE_FILE", root / "ip_cache.json"),
+        ]
+        for patcher in self.path_patches:
+            patcher.start()
+        manager.ensure_dirs()
+        manager.active_openvpn_process = None
+        manager.active_openvpn_node_id = ""
+        manager.is_connecting = False
+        with manager.probing_nodes_lock:
+            manager.probing_node_ids.clear()
+
+    def tearDown(self) -> None:
+        manager.batch_test_cancel_event.set()
+        t = manager.batch_test_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3)
+        with manager.batch_test_lock:
+            manager.batch_test_status.update({"running": False, "done": 0, "total": 0, "message": ""})
+        for patcher in reversed(self.path_patches):
+            patcher.stop()
+        self.temp_dir.cleanup()
+
+    def _make_node(
+        self,
+        nid: str,
+        ip: str,
+        status: str = "not_checked",
+        probed_at: float | None = None,
+        proto: str = "udp",
+        country_short: str = "JP",
+    ) -> dict:
+        now_ts = manager.time.time()
+        return {
+            "id": nid,
+            "ip": ip,
+            "remote_host": ip,
+            "remote_port": 1194 if proto == "udp" else 443,
+            "proto": proto,
+            "country": "日本" if country_short == "JP" else "美国",
+            "country_short": country_short,
+            "score": 500,
+            "ping": 30,
+            "speed": 10_000_000,
+            "sessions": 2,
+            "uptime_ms": 86_400_000,
+            "config_file": str(manager.CONFIG_DIR / f"{nid}.ovpn"),
+            "config_text": f"client\ndev tun\nproto {proto}\nremote {ip} {1194 if proto == 'udp' else 443}\n",
+            "fetched_at": now_ts,
+            "probe_status": status,
+            "probe_message": "ok" if status == "available" else ("dead" if status == "unavailable" else ""),
+            "probed_at": (now_ts if probed_at is None else probed_at),
+            "latency_ms": 25 if status == "available" else 0,
+        }
+
+    def test_merge_nodes_pool_incremental_keeps_existing_and_prunes_unavailable(self) -> None:
+        now_ts = manager.time.time()
+        old_avail = self._make_node("old-avail", "198.51.100.1", status="available", probed_at=now_ts - 30)
+        old_avail.update({
+            "ip_type": "residential",
+            "ip_type_confidence": "high",
+            "ip_type_sources": ["ip-api.com"],
+            "geo_country_short": "JP",
+        })
+        old_shared = self._make_node("old-shared", "198.51.100.2", status="available", probed_at=now_ts - 20)
+        old_shared.update({
+            "ip_type": "residential",
+            "ip_type_confidence": "medium",
+            "ip_type_sources": ["ip-api.com"],
+            "geo_country_short": "JP",
+        })
+        bad_missing = self._make_node("bad-missing", "198.51.100.3", status="unavailable", probed_at=now_ts - 10)
+        bad_dup = self._make_node("bad-dup", "198.51.100.4", status="unavailable", probed_at=now_ts - 10)
+
+        for n in (old_avail, old_shared, bad_missing, bad_dup):
+            Path(n["config_file"]).write_text(n["config_text"], encoding="utf-8")
+
+        cand_shared = self._make_node("old-shared", "198.51.100.2", status="not_checked", probed_at=0)
+        cand_shared["score"] = 9999
+        cand_bad_dup = self._make_node("bad-dup", "198.51.100.4", status="not_checked", probed_at=0)
+        cand_new = self._make_node("brand-new", "198.51.100.5", status="not_checked", probed_at=0)
+
+        merged, stats = manager.merge_nodes_pool(
+            [old_avail, old_shared, bad_missing, bad_dup],
+            [cand_shared, cand_bad_dup, cand_new],
+            now_ts=now_ts,
+        )
+        manager._sync_pool_config_files(merged)
+
+        ids = {n["id"] for n in merged}
+        self.assertEqual({"old-avail", "old-shared", "brand-new"}, ids)
+        self.assertEqual(1, stats["added"])
+        self.assertEqual(1, stats["updated"])
+        self.assertEqual(1, stats["kept"])
+        self.assertEqual(2, stats["pruned_unavailable"])
+
+        shared_node = next(n for n in merged if n["id"] == "old-shared")
+        self.assertEqual("available", shared_node["probe_status"])
+        self.assertEqual(9999, shared_node["score"])
+        self.assertEqual("medium", shared_node["ip_type_confidence"])
+        self.assertEqual(["ip-api.com"], shared_node["ip_type_sources"])
+        self.assertEqual("JP", shared_node["geo_country_short"])
+
+        self.assertFalse((manager.CONFIG_DIR / "bad-missing.ovpn").exists())
+        self.assertFalse((manager.CONFIG_DIR / "bad-dup.ovpn").exists())
+        self.assertTrue((manager.CONFIG_DIR / "brand-new.ovpn").exists())
+
+    def test_incremental_fetch_nodes_merges_without_disrupting_active_tunnel(self) -> None:
+        now_ts = manager.time.time()
+        active_n = self._make_node("active-1", "198.51.100.10", status="available", probed_at=now_ts)
+        active_n["active"] = True
+        standby1 = self._make_node("standby-1", "198.51.100.11", status="available", probed_at=now_ts)
+        standby2 = self._make_node("standby-2", "198.51.100.12", status="available", probed_at=now_ts)
+        dead_old = self._make_node("dead-old", "198.51.100.13", status="unavailable", probed_at=now_ts)
+        manager.write_json(manager.NODES_FILE, [active_n, standby1, standby2, dead_old])
+
+        proc = FakeProcess()
+        manager.active_openvpn_process = proc
+        manager.active_openvpn_node_id = "active-1"
+
+        new_cand = self._make_node("new-inc-1", "198.51.100.14", status="not_checked", probed_at=0)
+        dead_reappear = self._make_node("dead-old", "198.51.100.13", status="not_checked", probed_at=0)
+
+        with (
+            mock.patch.object(manager, "fetch_candidates", return_value=[new_cand, dead_reappear]),
+            mock.patch.object(manager, "test_multiple_nodes") as probe_mock,
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            summary = manager.incremental_fetch_nodes()
+
+        self.assertIn("新增 1 个", summary)
+        self.assertIn("剔除不可用 1 个", summary)
+        probe_mock.assert_not_called()
+        self.assertTrue(proc.running)
+        stored_ids = {n["id"] for n in manager.read_nodes()}
+        self.assertEqual({"active-1", "standby-1", "standby-2", "new-inc-1"}, stored_ids)
+        self.assertIn("dead-old", manager.load_blacklist())
+
+    def test_maintain_valid_nodes_prunes_prior_unavailable_on_next_fetch(self) -> None:
+        now_ts = manager.time.time()
+        old_dead = self._make_node("old-dead", "198.51.100.20", status="unavailable", probed_at=now_ts - 60)
+        manager.write_json(manager.NODES_FILE, [old_dead])
+
+        cand_dead_again = self._make_node("old-dead", "198.51.100.20", status="not_checked", probed_at=0)
+        cand_fresh = self._make_node("fresh-1", "198.51.100.21", status="not_checked", probed_at=0)
+
+        with (
+            mock.patch.object(manager, "fetch_candidates", return_value=[cand_dead_again, cand_fresh]),
+            mock.patch.object(manager.vpn_utils, "ping_latency_ms", return_value=15),
+            mock.patch.object(manager, "run_openvpn_until_ready", return_value=(True, "ready", None)),
+            mock.patch.object(manager, "auto_switch_node"),
+            mock.patch.object(manager, "auto_check_purity", return_value=0),
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            manager.maintain_valid_nodes(force=True)
+
+        stored_ids = [n["id"] for n in manager.read_nodes()]
+        self.assertEqual(["fresh-1"], stored_ids)
+
+    def test_effective_fetch_schedule_respects_config_and_short_env(self) -> None:
+        cfg = manager.load_ui_config()
+        cfg["auto_fetch_enabled"] = False
+        cfg["fetch_interval_minutes"] = 15
+        manager.write_json(manager.DATA_DIR / "ui_auth.json", cfg)
+        enabled, secs = manager.effective_fetch_schedule()
+        self.assertEqual((False, 900), (enabled, secs))
+
+        with mock.patch.object(manager, "FETCH_INTERVAL_SECONDS", 20):
+            enabled2, secs2 = manager.effective_fetch_schedule()
+            self.assertEqual((False, 20), (enabled2, secs2))
+
+    def test_ping_latency_ms_skips_redundant_icmp_and_tcp_for_proto(self) -> None:
+        with (
+            mock.patch.object(manager.vpn_utils, "get_physical_interface", return_value="eth0"),
+            mock.patch.object(manager.vpn_utils, "tcp_latency_ms", return_value=22) as tcp_mock,
+            mock.patch.object(manager.vpn_utils.subprocess, "run") as sub_mock,
+        ):
+            ms_tcp = manager.vpn_utils.ping_latency_ms("198.51.100.30", 443, 50, proto="tcp-client")
+            self.assertEqual(22, ms_tcp)
+            tcp_mock.assert_called_once()
+            sub_mock.assert_not_called()
+
+        with (
+            mock.patch.object(manager.vpn_utils, "get_physical_interface", return_value="eth0"),
+            mock.patch.object(manager.vpn_utils, "tcp_latency_ms", return_value=99) as tcp_mock,
+            mock.patch.object(manager.vpn_utils.subprocess, "run", side_effect=subprocess.TimeoutExpired("ping", 2)) as sub_mock,
+        ):
+            ms_udp = manager.vpn_utils.ping_latency_ms("198.51.100.31", 1194, 45, proto="udp")
+            self.assertEqual(45, ms_udp)
+            self.assertEqual(1, sub_mock.call_count)
+            tcp_mock.assert_not_called()
+
+    def test_tcp_node_fast_precheck_prunes_unreachable_without_spawning_openvpn(self) -> None:
+        tcp_node = self._make_node("tcp-dead", "198.51.100.40", status="not_checked", proto="tcp")
+        manager.write_json(manager.NODES_FILE, [tcp_node])
+
+        with (
+            mock.patch.object(manager.vpn_utils, "get_upstream_proxy", return_value=(None, None, None)),
+            mock.patch.object(manager.vpn_utils, "get_physical_interface", return_value=None),
+            mock.patch.object(manager.vpn_utils, "tcp_latency_ms", return_value=0),
+            mock.patch.object(manager, "run_openvpn_until_ready") as ovpn_mock,
+        ):
+            res = manager.test_node_by_id("tcp-dead", priority=True)
+
+        ovpn_mock.assert_not_called()
+        self.assertEqual("unavailable", res["probe_status"])
+        self.assertIn("TCP 端口预检", res["probe_message"])
+
+    def test_test_multiple_nodes_sliding_window_avoids_batch_barrier(self) -> None:
+        nodes = [
+            self._make_node(f"n-{i}", f"198.51.100.{50 + i}", status="not_checked", proto="udp")
+            for i in range(6)
+        ]
+        manager.write_json(manager.NODES_FILE, nodes)
+
+        def fake_openvpn(config_file, **kwargs):
+            if "n-0" in config_file:
+                manager.time.sleep(0.25)
+            return True, "ok", None
+
+        with (
+            mock.patch.object(manager.vpn_utils, "ping_latency_ms", return_value=12),
+            mock.patch.object(manager, "run_openvpn_until_ready", side_effect=fake_openvpn),
+            mock.patch.object(manager, "NODE_PROBE_WORKERS", 3),
+        ):
+            started = manager.time.monotonic()
+            results = manager.test_multiple_nodes([n["id"] for n in nodes])
+            elapsed = manager.time.monotonic() - started
+
+        self.assertEqual(6, len(results))
+        self.assertLess(elapsed, 0.45)
+
+    def test_async_batch_test_supports_cancel_and_restores_status(self) -> None:
+        nodes = [
+            self._make_node(f"b-{i}", f"198.51.100.{70 + i}", status="not_checked", proto="udp")
+            for i in range(6)
+        ]
+        manager.write_json(manager.NODES_FILE, nodes)
+        first_started = threading.Event()
+
+        def slow_openvpn(config_file, **kwargs):
+            cancel_ev = kwargs.get("cancel_event")
+            first_started.set()
+            for _ in range(30):
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return False, "连接操作已取消", None
+                manager.time.sleep(0.02)
+            return True, "ok", None
+
+        with (
+            mock.patch.object(manager.vpn_utils, "ping_latency_ms", return_value=10),
+            mock.patch.object(manager, "run_openvpn_until_ready", side_effect=slow_openvpn),
+            mock.patch.object(manager, "NODE_PROBE_WORKERS", 2),
+        ):
+            status = manager.start_async_batch_test([n["id"] for n in nodes])
+            self.assertTrue(status["running"])
+            self.assertTrue(first_started.wait(timeout=2))
+            manager.stop_async_batch_test()
+            t = manager.batch_test_thread
+            if t is not None:
+                t.join(timeout=5)
+
+        state = manager.get_state()
+        self.assertFalse(state["batch_test_running"])
+        stored = manager.read_nodes()
+        self.assertTrue(all(n["probe_status"] == "not_checked" for n in stored))
+
+    def test_single_test_node_by_id_does_not_block_on_http_ip_enrichment(self) -> None:
+        node = self._make_node("single-fast", "198.51.100.88", status="not_checked", proto="udp")
+        manager.write_json(manager.NODES_FILE, [node])
+        manager.ip_enrichment_wakeup.clear()
+
+        with (
+            mock.patch.object(manager.vpn_utils, "ping_latency_ms", return_value=18),
+            mock.patch.object(manager, "run_openvpn_until_ready", return_value=(True, "ok", None)),
+            mock.patch.object(manager.vpn_utils, "enrich_ip_info") as enrich_mock,
+        ):
+            res = manager.test_node_by_id("single-fast", priority=True)
+
+        enrich_mock.assert_not_called()
+        self.assertEqual("available", res["probe_status"])
+        self.assertEqual(18, res["latency_ms"])
+        self.assertTrue(manager.ip_enrichment_wakeup.is_set())
+
+    def test_sort_all_nodes_reads_purity_cache_once(self) -> None:
+        nodes = [
+            self._make_node(f"s-{i}", f"198.51.100.{100 + i}", status="not_checked")
+            for i in range(40)
+        ]
+        with mock.patch.object(manager, "load_purity_cache", return_value={}) as cache_mock:
+            manager.sort_all_nodes(nodes)
+        self.assertEqual(1, cache_mock.call_count)
+
+    def test_ui_prefs_persistence_and_controls_in_node_vm(self) -> None:
+        self.assertIn("jdy_ui_prefs_v1", manager.INDEX_HTML)
+        self.assertIn('id="btn_reset_filters"', manager.INDEX_HTML)
+        self.assertIn('id="net_auto_fetch_enabled"', manager.INDEX_HTML)
+        self.assertIn('id="net_fetch_interval_minutes"', manager.INDEX_HTML)
+        self.assertIn("./api/test_nodes_async", manager.INDEX_HTML)
+        self.assertIn("./api/stop_test_nodes", manager.INDEX_HTML)
+
+        if not shutil.which("node"):
+            self.skipTest("Node.js is not installed; UI prefs VM check skipped")
+
+        scripts = re.findall(r"<script>(.*?)</script>", manager.INDEX_HTML, re.DOTALL)
+        full_js = "\n".join(scripts)
+        start_idx = full_js.index("let nodes=[], state={}")
+        prefs_block = full_js[start_idx:full_js.index("function updateCountryFilterLabel()")]
+
+        vm_test_code = """
+const assert = require('assert');
+const storageMap = new Map();
+global.localStorage = {
+  getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => storageMap.set(k, String(v)),
+};
+const elements = {
+  status_filter: { value: 'all' },
+  ip_type_filter: { value: '' },
+  sort_filter: { value: 'composite' },
+  log_filter_select: { value: 'all' },
+  btn_reset_filters: { style: { display: 'none' } },
+  country_filter_label: { textContent: '所有国家' },
+  favorites_panel: { style: { display: 'none' } },
+  btn_favorites: { classList: { add(){}, remove(){} } },
+  refresh: { click(){ global.refreshClicked = true; } },
+};
+global.document = { getElementById: id => elements[id] || null, querySelectorAll: () => [], addEventListener: () => {} };
+global.window = { setTimeout: () => 0, clearTimeout: () => {} };
+let showFavoritesOnly = false;
+let stableSortNodesCalled = 0;
+function stableSortNodes(){ stableSortNodesCalled++; }
+function render(){ if (typeof updateResetFiltersButton === 'function') updateResetFiltersButton(); }
+function updateCountryFilterLabel(){
+  elements.country_filter_label.textContent = selectedDiscoveryCountries.size ? `已选 ${selectedDiscoveryCountries.size} 个国家` : '所有国家';
+}
+function updateFavPanelUI(){
+  elements.favorites_panel.style.display = showFavoritesOnly ? 'block' : 'none';
+}
+PREFS_JS
+state = { discovery_countries: [] };
+// 1. Change filters & save
+elements.status_filter.value = 'available';
+elements.ip_type_filter.value = 'residential';
+elements.sort_filter.value = 'latency';
+elements.log_filter_select.value = 'vpn';
+showFavoritesOnly = true;
+currentPage = 4;
+selectedDiscoveryCountries = new Set(['JP', 'US']);
+countryOverrideActive = true;
+saveUiPrefs();
+// 2. Simulate page reload resetting all DOM & in-memory state
+elements.status_filter.value = 'all';
+elements.ip_type_filter.value = '';
+elements.sort_filter.value = 'composite';
+elements.log_filter_select.value = 'all';
+showFavoritesOnly = false;
+currentPage = 1;
+selectedDiscoveryCountries = new Set();
+countryOverrideActive = false;
+discoveryCountriesDirty = false;
+restoreUiPrefs();
+assert.strictEqual(elements.status_filter.value, 'available');
+assert.strictEqual(elements.ip_type_filter.value, 'residential');
+assert.strictEqual(elements.sort_filter.value, 'latency');
+assert.strictEqual(elements.log_filter_select.value, 'vpn');
+assert.strictEqual(showFavoritesOnly, true);
+assert.strictEqual(currentPage, 4);
+assert.deepStrictEqual(Array.from(selectedDiscoveryCountries), ['JP', 'US']);
+assert.strictEqual(countryOverrideActive, true);
+assert.strictEqual(elements.btn_reset_filters.style.display, 'inline-flex');
+// 3. Corrupt storage fallback safety (including string 'false' boolean & empty country override)
+storageMap.set('jdy_ui_prefs_v1', JSON.stringify({ status_filter: 'bad', ip_type_filter: 'bad', sort_filter: 'bad', show_favorites_only: 'false', current_page: -5, country_override: [] }));
+restoreUiPrefs();
+assert.strictEqual(elements.status_filter.value, 'all');
+assert.strictEqual(elements.ip_type_filter.value, '');
+assert.strictEqual(elements.sort_filter.value, 'composite');
+assert.strictEqual(showFavoritesOnly, false);
+assert.strictEqual(currentPage, 1);
+assert.strictEqual(countryOverrideActive, true);
+assert.strictEqual(elements.btn_reset_filters.style.display, 'inline-flex');
+// 4. Reset filters
+elements.status_filter.value = 'unavailable';
+resetUiFilters();
+assert.strictEqual(elements.status_filter.value, 'all');
+assert.strictEqual(countryOverrideActive, false);
+assert.strictEqual(elements.btn_reset_filters.style.display, 'none');
+""".replace("PREFS_JS", prefs_block)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as handle:
+            handle.write(vm_test_code)
+            vm_path = handle.name
+        try:
+            proc = subprocess.run(["node", vm_path], capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+        finally:
+            Path(vm_path).unlink(missing_ok=True)
+
+    def test_connect_node_failure_preserves_concurrent_pool_updates(self) -> None:
+        target = self._make_node("target-1", "198.51.100.120", status="not_checked")
+        other = self._make_node("other-1", "198.51.100.121", status="not_checked")
+        manager.write_json(manager.NODES_FILE, [target, other])
+        handshake_entered = threading.Event()
+        allow_fail = threading.Event()
+
+        def slow_fail(*args, **kwargs):
+            handshake_entered.set()
+            allow_fail.wait(timeout=3)
+            return False, "AUTH_FAILED", None
+
+        with (
+            mock.patch.object(manager, "run_openvpn_until_ready", side_effect=slow_fail),
+            mock.patch.object(manager, "stop_active_openvpn"),
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            err_box: list[Exception] = []
+            def _do_connect() -> None:
+                try:
+                    manager.connect_node("target-1")
+                except Exception as exc:
+                    err_box.append(exc)
+            t = threading.Thread(target=_do_connect)
+            t.start()
+            self.assertTrue(handshake_entered.wait(timeout=2))
+            with manager.lock:
+                cur = manager.read_nodes()
+                for item in cur:
+                    if item["id"] == "other-1":
+                        item["probe_status"] = "available"
+                cur.append(self._make_node("concurrent-new", "198.51.100.122", status="available"))
+                manager.write_json(manager.NODES_FILE, cur)
+            allow_fail.set()
+            t.join(timeout=3)
+
+        self.assertTrue(err_box)
+        stored = {n["id"]: n for n in manager.read_nodes()}
+        self.assertIn("concurrent-new", stored)
+        self.assertEqual("available", stored["other-1"]["probe_status"])
+        self.assertEqual("unavailable", stored["target-1"]["probe_status"])
+
+    def test_concurrent_probing_claims_exclusively_and_protects_active_node(self) -> None:
+        n1 = self._make_node("p-1", "198.51.100.130", status="not_checked")
+        n2 = self._make_node("p-2", "198.51.100.131", status="testing")
+        manager.write_json(manager.NODES_FILE, [n1, n2])
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_probe(config_file, **kwargs):
+            if "p-1" in config_file:
+                entered.set()
+                release.wait(timeout=3)
+                return False, "dead", None
+            return False, "dead", None
+
+        with (
+            mock.patch.object(manager.vpn_utils, "ping_latency_ms", return_value=10),
+            mock.patch.object(manager, "run_openvpn_until_ready", side_effect=slow_probe),
+        ):
+            res_box: list[list[dict]] = []
+            t = threading.Thread(target=lambda: res_box.append(manager.test_multiple_nodes(["p-1", "p-2"])))
+            t.start()
+            self.assertTrue(entered.wait(timeout=2))
+            with self.assertRaisesRegex(RuntimeError, "正在检测中"):
+                manager.test_node_by_id("p-1")
+            with manager.lock:
+                cur = manager.read_nodes()
+                for item in cur:
+                    if item["id"] == "p-1":
+                        item["active"] = True
+                        item["probe_status"] = "available"
+                manager.write_json(manager.NODES_FILE, cur)
+            release.set()
+            t.join(timeout=3)
+
+        stored = {n["id"]: n for n in manager.read_nodes()}
+        self.assertEqual("available", stored["p-1"]["probe_status"])
+        self.assertTrue(stored["p-1"]["active"])
+
+    def test_merge_nodes_pool_protects_connecting_node_and_filters_candidates_symmetrically(self) -> None:
+        now_ts = manager.time.time()
+        connecting_us = self._make_node("conn-us", "198.51.100.140", status="not_checked", country_short="US")
+        old_us = self._make_node("old-us", "198.51.100.141", status="available", country_short="US")
+        manager.write_json(manager.NODES_FILE, [connecting_us, old_us])
+
+        cand_us = self._make_node("cand-us", "198.51.100.142", status="not_checked", country_short="US")
+        cand_jp_bl = self._make_node("cand-jp-bl", "198.51.100.143", status="not_checked", country_short="JP")
+        cand_jp_ok = self._make_node("cand-jp-ok", "198.51.100.144", status="not_checked", country_short="JP")
+        blacklist = {"cand-jp-bl": {"id": "cand-jp-bl", "until": now_ts + 600}}
+
+        merged, _ = manager.merge_nodes_pool(
+            [connecting_us, old_us],
+            [cand_us, cand_jp_bl, cand_jp_ok],
+            discovery_countries=["JP"],
+            blacklist=blacklist,
+            protected_node_ids={"conn-us"},
+            now_ts=now_ts,
+        )
+        ids = {n["id"] for n in merged}
+        self.assertEqual({"conn-us", "cand-jp-ok"}, ids)
+
+    def test_collector_loop_retries_after_30s_when_fetch_fails_without_connection(self) -> None:
+        fake_now = [1000.0]
+        maintain_calls: list[float] = []
+
+        def fake_time() -> float:
+            return fake_now[0]
+
+        def fake_sleep(sec: float) -> None:
+            fake_now[0] += sec
+            if len(maintain_calls) >= 2:
+                raise StopIteration("stop-loop")
+
+        def fake_maintain(force: bool = False) -> str:
+            maintain_calls.append(fake_now[0])
+            return "没有拉取到新节点"
+
+        with (
+            mock.patch.object(manager.time, "time", side_effect=fake_time),
+            mock.patch.object(manager.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(manager, "maintain_valid_nodes", side_effect=fake_maintain),
+            mock.patch.object(manager, "active_openvpn_running", return_value=False),
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            with self.assertRaises(StopIteration):
+                manager.collector_loop()
+
+        self.assertEqual([1000.0, 1030.0], maintain_calls)
+
+    def test_batch_test_finally_does_not_clobber_released_node_new_state(self) -> None:
+        n1 = self._make_node("rel-1", "198.51.100.150", status="not_checked", proto="udp")
+        n2 = self._make_node("rel-2", "198.51.100.151", status="not_checked", proto="udp")
+        manager.write_json(manager.NODES_FILE, [n1, n2])
+
+        n1_done = threading.Event()
+        allow_n2_finish = threading.Event()
+
+        def fake_probe(config_file, **kwargs):
+            if "rel-1" in config_file:
+                n1_done.set()
+                return False, "first-dead", None
+            if "rel-2" in config_file:
+                allow_n2_finish.wait(timeout=3)
+                return True, "ready", None
+            return False, "none", None
+
+        with (
+            mock.patch.object(manager.vpn_utils, "ping_latency_ms", return_value=12),
+            mock.patch.object(manager, "run_openvpn_until_ready", side_effect=fake_probe),
+            mock.patch.object(manager, "NODE_PROBE_WORKERS", 2),
+        ):
+            t = threading.Thread(target=lambda: manager.test_multiple_nodes(["rel-1", "rel-2"]))
+            t.start()
+            self.assertTrue(n1_done.wait(timeout=2))
+            # Wait for n1 to be released from batch and update its state via single test or external update
+            manager.time.sleep(0.1)
+            with manager.lock:
+                cur = manager.read_nodes()
+                for item in cur:
+                    if item["id"] == "rel-1":
+                        item["probe_status"] = "available"
+                        item["probe_message"] = "newly-revived"
+                manager.write_json(manager.NODES_FILE, cur)
+            allow_n2_finish.set()
+            t.join(timeout=3)
+
+        stored = {n["id"]: n for n in manager.read_nodes()}
+        self.assertEqual("available", stored["rel-1"]["probe_status"])
+        self.assertEqual("newly-revived", stored["rel-1"]["probe_message"])
+
 if __name__ == "__main__":
     unittest.main()

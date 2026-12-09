@@ -254,14 +254,16 @@ def get_physical_interface() -> str | None:
         physical_interface_cache = (detected, now)
         return detected
 
-def tcp_latency_ms(host: str, port: int, dev: str | None = None) -> int:
+def tcp_latency_ms(host: str, port: int, dev: str | None = None, timeout: float = 2.0) -> int:
+    if not host or port <= 0:
+        return 0
     started = time.time()
     # Auto-detect address family based on host address
     af = socket.AF_INET6 if ":" in host else socket.AF_INET
     s = None
     try:
         s = socket.socket(af, socket.SOCK_STREAM)
-        s.settimeout(5)
+        s.settimeout(timeout)
         if dev:
             try:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode("utf-8"))
@@ -278,37 +280,38 @@ def tcp_latency_ms(host: str, port: int, dev: str | None = None) -> int:
             except Exception:
                 pass
 
-def ping_latency_ms(host: str, port: int, fallback_ping: int = 0) -> int:
+def ping_latency_ms(
+    host: str,
+    port: int,
+    fallback_ping: int = 0,
+    proto: str = "unknown",
+    timeout: float = 1.5,
+) -> int:
     dev = get_physical_interface()
-    # 1. Try ping with interface binding
-    if dev:
-        try:
-            cmd = ["ping", "-c", "1", "-W", "2", "-I", dev, host]
-            res = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=2
-            )
-            if res.returncode == 0:
-                match = re.search(r"time=([\d.]+)\s*ms", res.stdout)
-                if match:
-                    val = int(float(match.group(1)))
-                    if val > 0:
-                        return val
-        except Exception:
-            pass
+    proto_lower = str(proto or "").lower()
 
-    # 2. Try ping without interface binding
+    # 1. For TCP nodes, direct TCP handshake measures real RTT and avoids 2-4s ICMP timeouts
+    if "tcp" in proto_lower and port > 0:
+        tcp_val = tcp_latency_ms(host, port, dev, timeout=timeout)
+        if tcp_val > 0:
+            return tcp_val
+        if fallback_ping > 0:
+            return fallback_ping
+        return 0
+
+    # 2. For UDP/unknown nodes, run a single fast ICMP ping (bound to physical interface when known)
+    ping_timeout_sec = max(1, int(round(timeout)))
+    cmd = ["ping", "-c", "1", "-W", str(ping_timeout_sec)]
+    if dev:
+        cmd.extend(["-I", dev])
+    cmd.append(host)
     try:
-        cmd = ["ping", "-c", "1", "-W", "2", host]
         res = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=2
+            timeout=timeout + 0.5,
         )
         if res.returncode == 0:
             match = re.search(r"time=([\d.]+)\s*ms", res.stdout)
@@ -319,10 +322,11 @@ def ping_latency_ms(host: str, port: int, fallback_ping: int = 0) -> int:
     except Exception:
         pass
 
-    # 3. Try TCP latency check
-    tcp_val = tcp_latency_ms(host, port, dev)
-    if tcp_val > 0:
-        return tcp_val
+    # 3. Only probe TCP when protocol is unknown (skip futile TCP timeout on pure UDP nodes)
+    if "udp" not in proto_lower and port > 0:
+        tcp_val = tcp_latency_ms(host, port, dev, timeout=timeout)
+        if tcp_val > 0:
+            return tcp_val
 
     # 4. Fallback
     if fallback_ping > 0:

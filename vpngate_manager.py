@@ -22,7 +22,7 @@ from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import concurrent.futures
 import sys
 import uuid
@@ -111,14 +111,17 @@ MIRROR_META_URL = os.environ.get(
 ).strip()
 # Kept as the primary URL for diagnostics and backwards-compatible state output.
 API_URL = API_HTTPS_URL
-FETCH_INTERVAL_SECONDS = env_int("FETCH_INTERVAL_SECONDS", 1260, 1)
+FETCH_INTERVAL_SECONDS = env_int("FETCH_INTERVAL_SECONDS", 600, 1)
 CHECK_INTERVAL_SECONDS = env_int("CHECK_INTERVAL_SECONDS", 1260, 1)
 TARGET_VALID_NODES = env_int("TARGET_VALID_NODES", 3, 1)
 MAX_SCAN_ROWS = env_int("MAX_SCAN_ROWS", 300, 1)
+MAX_NODE_POOL_SIZE = env_int("MAX_NODE_POOL_SIZE", 1000, 50, 5000)
 API_FETCH_TIMEOUT_SECONDS = env_int("API_FETCH_TIMEOUT_SECONDS", 10, 1, 60)
 API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 6, 2, 30)
 OPENVPN_TEST_TIMEOUT_SECONDS = env_int("OPENVPN_TEST_TIMEOUT_SECONDS", 35, 1)
+OPENVPN_PROBE_TIMEOUT_SECONDS = env_int("OPENVPN_PROBE_TIMEOUT_SECONDS", 9, 3, 35)
 MANUAL_TEST_NODE_LIMIT = env_int("MANUAL_TEST_NODE_LIMIT", 5, 1, 20)
+BATCH_TEST_ASYNC_LIMIT = env_int("BATCH_TEST_ASYNC_LIMIT", 100, 1, 500)
 INITIAL_CONNECT_TEST_LIMIT = env_int("INITIAL_CONNECT_TEST_LIMIT", 10, 1, 50)
 NODE_PROBE_WORKERS = env_int("NODE_PROBE_WORKERS", 5, 1, 20)
 PROXY_FAILURE_THRESHOLD = env_int("PROXY_FAILURE_THRESHOLD", 3, 1, 10)
@@ -177,6 +180,7 @@ pending_openvpn_process: subprocess.Popen[str] | None = None
 active_connection_cancel_event: threading.Event | None = None
 connection_epoch = 0
 active_openvpn_node_id = ""
+pending_connect_node_id = ""
 is_connecting = False
 last_active_ping_time = 0.0
 last_active_latency = 0
@@ -188,6 +192,13 @@ last_checker_heartbeat = 0.0
 last_pinger_heartbeat = 0.0
 server_start_time = time.time()
 ip_enrichment_wakeup = threading.Event()
+probing_nodes_lock = threading.Lock()
+probing_node_ids: set[str] = set()
+probing_owners: dict[str, str] = {}
+batch_test_lock = threading.Lock()
+batch_test_cancel_event = threading.Event()
+batch_test_thread: threading.Thread | None = None
+batch_test_status: dict[str, Any] = {"running": False, "done": 0, "total": 0, "message": ""}
 
 IP_ENRICHMENT_FIELDS = (
     "owner",
@@ -646,6 +657,8 @@ def load_ui_config() -> dict[str, Any]:
             "favorite_node_ids": [],
             "fav_fail_fallback": False,
             "discovery_countries": [],
+            "auto_fetch_enabled": True,
+            "fetch_interval_minutes": bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 10, 1, 120),
             "proxy_user": "",
             "proxy_pass": "",
             "proxy_mode": "both",
@@ -660,7 +673,7 @@ def load_ui_config() -> dict[str, Any]:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
                 for key, val in data.items():
                     config[key] = val
-                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries"]:
+                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "auto_fetch_enabled", "fetch_interval_minutes"]:
                     if key not in data:
                         updated = True
             except Exception:
@@ -698,6 +711,17 @@ def load_ui_config() -> dict[str, Any]:
         if normalized_discovery_countries != config.get("discovery_countries"):
             config["discovery_countries"] = normalized_discovery_countries
             updated = True
+
+        normalized_auto_fetch = bool(config.get("auto_fetch_enabled", True))
+        if normalized_auto_fetch is not config.get("auto_fetch_enabled"):
+            config["auto_fetch_enabled"] = normalized_auto_fetch
+            updated = True
+
+        default_fetch_mins = bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 10, 1, 120)
+        normalized_fetch_mins = bounded_int(config.get("fetch_interval_minutes"), default_fetch_mins, 1, 120)
+        if normalized_fetch_mins != config.get("fetch_interval_minutes"):
+            config["fetch_interval_minutes"] = normalized_fetch_mins
+            updated = True
             
         if not auth_file.exists() or updated:
             try:
@@ -707,6 +731,15 @@ def load_ui_config() -> dict[str, Any]:
                 pass
                 
         return config
+
+def effective_fetch_schedule(ui_cfg: dict[str, Any] | None = None) -> tuple[bool, int]:
+    cfg = load_ui_config() if ui_cfg is None else ui_cfg
+    enabled = bool(cfg.get("auto_fetch_enabled", True))
+    if FETCH_INTERVAL_SECONDS < 60:
+        return enabled, FETCH_INTERVAL_SECONDS
+    default_mins = bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 10, 1, 120)
+    mins = bounded_int(cfg.get("fetch_interval_minutes"), default_mins, 1, 120)
+    return enabled, mins * 60
 
 def persist_discovery_countries(value: Any) -> list[str]:
     if not isinstance(value, list):
@@ -866,7 +899,16 @@ def get_state() -> dict[str, Any]:
     state["fixed_node_id"] = ui_cfg.get("fixed_node_id", "")
     state["favorite_node_ids"] = ui_cfg.get("favorite_node_ids", [])
     state["discovery_countries"] = normalize_discovery_countries(ui_cfg.get("discovery_countries"))
+    auto_fetch_enabled, effective_fetch_secs = effective_fetch_schedule(ui_cfg)
+    state["auto_fetch_enabled"] = auto_fetch_enabled
+    state["fetch_interval_minutes"] = bounded_int(ui_cfg.get("fetch_interval_minutes"), max(1, round(effective_fetch_secs / 60)), 1, 120)
+    state["fetch_interval_seconds"] = effective_fetch_secs
     state["fav_fail_fallback"] = False
+    with batch_test_lock:
+        state["batch_test_running"] = bool(batch_test_status.get("running"))
+        state["batch_test_done"] = int(batch_test_status.get("done") or 0)
+        state["batch_test_total"] = int(batch_test_status.get("total") or 0)
+        state["batch_test_message"] = str(batch_test_status.get("message") or "")
     
     return state
 
@@ -1261,17 +1303,232 @@ def mark_blacklisted(node: dict[str, Any], message: str) -> None:
     node_id = str(node.get("id") or "").strip()
     if not node_id:
         return
-    blacklist = load_blacklist()
-    now = time.time()
-    blacklist[node_id] = {
-        "id": node_id,
-        "ip": node.get("ip") or node.get("remote_host") or "",
-        "country": node.get("country", ""),
-        "reason": message,
-        "marked_at": now,
-        "until": now + INVALID_BACKOFF_SECONDS,
+    with lock:
+        blacklist = load_blacklist()
+        now = time.time()
+        blacklist[node_id] = {
+            "id": node_id,
+            "ip": node.get("ip") or node.get("remote_host") or "",
+            "country": node.get("country", ""),
+            "reason": message,
+            "marked_at": now,
+            "until": now + INVALID_BACKOFF_SECONDS,
+        }
+        write_json(BLACKLIST_FILE, blacklist)
+
+def _blacklist_entries_for_nodes(
+    nodes_to_block: list[dict[str, Any]],
+    reason_prefix: str = "节点不可用，合并去重后剔除",
+) -> int:
+    if not nodes_to_block:
+        return 0
+    with lock:
+        blacklist = load_blacklist()
+        now = time.time()
+        added = 0
+        for node in nodes_to_block:
+            node_id = str(node.get("id") or "").strip()
+            if not node_id:
+                continue
+            detail = str(node.get("probe_message") or "").strip()
+            reason = f"{reason_prefix}: {detail}" if detail else reason_prefix
+            blacklist[node_id] = {
+                "id": node_id,
+                "ip": node.get("ip") or node.get("remote_host") or "",
+                "country": node.get("country", ""),
+                "reason": reason[:300],
+                "marked_at": now,
+                "until": now + INVALID_BACKOFF_SECONDS,
+            }
+            added += 1
+        if added:
+            write_json(BLACKLIST_FILE, blacklist)
+        return added
+
+def _preserve_existing_node_metadata(
+    target: dict[str, Any],
+    previous: dict[str, Any],
+    now: float,
+    active_probing_ids: set[str] | None = None,
+) -> None:
+    for key in [
+        "probe_status",
+        "probe_message",
+        "latency_ms",
+        "probed_at",
+        "purity",
+        *IP_ENRICHMENT_FIELDS,
+    ]:
+        if key in previous and previous.get(key) not in (None, ""):
+            target[key] = previous.get(key)
+    status = str(target.get("probe_status") or "not_checked").lower()
+    probed_at = float(target.get("probed_at", 0) or 0)
+    if status == "testing" and (not active_probing_ids or target.get("id") not in active_probing_ids):
+        target["probe_status"] = "not_checked"
+        target["probe_message"] = ""
+    elif status == "available" and (probed_at <= 0 or (now - probed_at > 600)):
+        target["probe_status"] = "not_checked"
+        target["probe_message"] = "待复测（上次探测已超10分钟）"
+
+def merge_nodes_pool(
+    current_nodes: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    active_node_id: str = "",
+    discovery_countries: list[str] | None = None,
+    favorite_ids: set[str] | None = None,
+    blacklist: dict[str, dict[str, Any]] | None = None,
+    active_probing_ids: set[str] | None = None,
+    protected_node_ids: set[str] | None = None,
+    now_ts: float | None = None,
+    max_pool_size: int = MAX_NODE_POOL_SIZE,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    now = time.time() if now_ts is None else now_ts
+    selected_countries = set(normalize_discovery_countries(discovery_countries or []))
+    fav_set = favorite_ids or set()
+    active_blacklist = blacklist if blacklist is not None else {}
+    protected_set = set(protected_node_ids or ())
+    if active_node_id:
+        protected_set.add(active_node_id)
+
+    active_node: dict[str, Any] | None = None
+    protected_old_nodes: dict[str, dict[str, Any]] = {}
+    unavailable_old_nodes: list[dict[str, Any]] = []
+    unavailable_old_ids: set[str] = set()
+    kept_old_by_id: dict[str, dict[str, Any]] = {}
+
+    for prev in current_nodes:
+        if not isinstance(prev, dict):
+            continue
+        nid = str(prev.get("id") or "").strip()
+        if not nid:
+            continue
+        if active_node_id and nid == active_node_id:
+            active_node = dict(prev)
+            continue
+        if nid in protected_set:
+            protected_old_nodes[nid] = dict(prev)
+            continue
+        prev_status = str(prev.get("probe_status") or "not_checked").lower()
+        if prev_status == "unavailable":
+            unavailable_old_nodes.append(prev)
+            unavailable_old_ids.add(nid)
+            continue
+        bl_entry = active_blacklist.get(nid)
+        if bl_entry and float(bl_entry.get("until", 0) or 0) > now:
+            continue
+        if selected_countries:
+            code = str(prev.get("country_short") or "").strip().upper()
+            if code not in selected_countries:
+                continue
+        kept_copy = dict(prev)
+        _preserve_existing_node_metadata(kept_copy, prev, now, active_probing_ids)
+        kept_old_by_id[nid] = kept_copy
+
+    merged_by_id: dict[str, dict[str, Any]] = {}
+    if active_node:
+        merged_by_id[str(active_node["id"])] = active_node
+    for pid, pnode in protected_old_nodes.items():
+        if pid not in merged_by_id:
+            merged_by_id[pid] = pnode
+
+    added_count = 0
+    updated_count = 0
+    pruned_duplicate_ids: set[str] = set(unavailable_old_ids)
+
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        cid = str(cand.get("id") or "").strip()
+        if not cid:
+            continue
+        if active_node_id and cid == active_node_id and active_node:
+            for meta_key in ("score", "ping", "speed", "sessions", "uptime_ms", "fetched_at", "config_text"):
+                if cand.get(meta_key) not in (None, ""):
+                    active_node[meta_key] = cand.get(meta_key)
+            continue
+        if cid in protected_set:
+            continue
+        if cid in unavailable_old_ids:
+            pruned_duplicate_ids.add(cid)
+            continue
+        bl_entry = active_blacklist.get(cid)
+        if bl_entry and float(bl_entry.get("until", 0) or 0) > now:
+            continue
+        if selected_countries:
+            cand_code = str(cand.get("country_short") or "").strip().upper()
+            if cand_code not in selected_countries:
+                continue
+        if cid in kept_old_by_id:
+            previous = kept_old_by_id.pop(cid)
+            merged_cand = dict(cand)
+            _preserve_existing_node_metadata(merged_cand, previous, now, active_probing_ids)
+            merged_by_id[cid] = merged_cand
+            updated_count += 1
+        elif cid not in merged_by_id:
+            merged_by_id[cid] = dict(cand)
+            added_count += 1
+
+    kept_only_count = 0
+    for oid, old_node in kept_old_by_id.items():
+        if oid not in merged_by_id:
+            merged_by_id[oid] = old_node
+            kept_only_count += 1
+
+    merged = [
+        n for n in merged_by_id.values()
+        if (n.get("id") in protected_set)
+        or str(n.get("probe_status") or "not_checked").lower() != "unavailable"
+    ]
+    merged = sort_all_nodes(merged)
+    if len(merged) > max_pool_size:
+        def _retention_key(node: dict[str, Any]) -> tuple[int, int, int, float, int]:
+            nid = str(node.get("id") or "")
+            is_act = 0 if (nid in protected_set) or node.get("active") else 1
+            is_avail = 0 if str(node.get("probe_status") or "").lower() == "available" else 1
+            is_fav = 0 if nid in fav_set else 1
+            fetched_at = float(node.get("fetched_at", 0) or 0)
+            c_score = parse_int(node.get("composite_score"))
+            return (is_act, is_avail, is_fav, -fetched_at, -c_score)
+        merged.sort(key=_retention_key)
+        merged = sort_all_nodes(merged[:max_pool_size])
+
+    stats = {
+        "added": added_count,
+        "updated": updated_count,
+        "kept": kept_only_count,
+        "pruned_unavailable": len(pruned_duplicate_ids),
+        "pruned_nodes": unavailable_old_nodes,
     }
-    write_json(BLACKLIST_FILE, blacklist)
+    return merged, stats
+
+def _sync_pool_config_files(merged_nodes: list[dict[str, Any]]) -> None:
+    CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+    keep_filenames: set[str] = set()
+    for node in merged_nodes:
+        cfg_file = node.get("config_file")
+        cfg_text = node.get("config_text")
+        if not cfg_file:
+            continue
+        config_path = Path(cfg_file)
+        keep_filenames.add(config_path.name)
+        if cfg_text:
+            try:
+                existing_text = config_path.read_text(encoding="utf-8") if config_path.exists() else None
+                if existing_text != cfg_text:
+                    config_path.write_text(cfg_text, encoding="utf-8")
+            except Exception:
+                pass
+    try:
+        for existing in CONFIG_DIR.glob("*.ovpn"):
+            if existing.name.startswith(".test_"):
+                continue
+            if existing.name not in keep_filenames:
+                try:
+                    existing.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
     ip = row.get("IP", "")
@@ -1584,7 +1841,7 @@ def get_openvpn_version() -> float:
     _openvpn_version = 2.4
     return _openvpn_version
 
-def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> list[str]:
+def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0", probe_mode: bool = False) -> list[str]:
     command = split_openvpn_command()
     command.extend(
         [
@@ -1600,12 +1857,6 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
             "--pull-filter",
             "ignore",
             "ifconfig-ipv6",
-            "--route-delay",
-            "2",
-            "--connect-retry-max",
-            "1",
-            "--connect-timeout",
-            "15",
             "--auth-user-pass",
             str(AUTH_FILE),
             "--auth-nocache",
@@ -1613,6 +1864,35 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
             "server",
         ]
     )
+    if probe_mode:
+        command.extend(
+            [
+                "--route-delay",
+                "0",
+                "--connect-retry",
+                "1",
+                "1",
+                "--connect-retry-max",
+                "1",
+                "--connect-timeout",
+                "5",
+                "--hand-window",
+                "8",
+                "--resolv-retry",
+                "1",
+            ]
+        )
+    else:
+        command.extend(
+            [
+                "--route-delay",
+                "2",
+                "--connect-retry-max",
+                "1",
+                "--connect-timeout",
+                "15",
+            ]
+        )
     
     version = get_openvpn_version()
     if version >= 2.5:
@@ -1645,7 +1925,7 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
         command.append("--route-nopull")
     return command
 
-def stop_process(process: subprocess.Popen[str] | None) -> None:
+def stop_process(process: subprocess.Popen[str] | None, wait_timeout: float = 8.0) -> None:
     if process is None or process.poll() is not None:
         return
     try:
@@ -1653,11 +1933,12 @@ def stop_process(process: subprocess.Popen[str] | None) -> None:
     except OSError:
         return
     try:
-        process.wait(timeout=8)
+        process.wait(timeout=wait_timeout)
     except subprocess.TimeoutExpired:
         try:
             process.kill()
-        except OSError:
+            process.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 def begin_connection_attempt() -> tuple[int, threading.Event]:
@@ -1787,10 +2068,15 @@ def run_openvpn_until_ready(
     track_pending: bool = False,
 ) -> tuple[bool, str, subprocess.Popen[str] | None]:
     global pending_openvpn_process
-    limit = timeout if timeout is not None else OPENVPN_TEST_TIMEOUT_SECONDS
+    probe_mode = not keep_alive
+    limit = timeout if timeout is not None else (OPENVPN_PROBE_TIMEOUT_SECONDS if probe_mode else OPENVPN_TEST_TIMEOUT_SECONDS)
     try:
+        try:
+            cmd = openvpn_command(config_file, route_nopull, dev, probe_mode=probe_mode)
+        except TypeError:
+            cmd = openvpn_command(config_file, route_nopull, dev)
         process = subprocess.Popen(
-            openvpn_command(config_file, route_nopull, dev),
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1875,6 +2161,19 @@ def run_openvpn_until_ready(
         if "cannot ioctl" in lower or "fatal error" in lower:
             message = line[-220:]
             break
+        if probe_mode and any(
+            err_tok in lower
+            for err_tok in (
+                "connection refused",
+                "network is unreachable",
+                "no route to host",
+                "tls key negotiation failed",
+                "tls handshake failed",
+                "cannot resolve host address",
+            )
+        ):
+            message = line[-220:]
+            break
     else:
         message = f"OpenVPN timeout after {limit}s."
 
@@ -1893,7 +2192,11 @@ def run_openvpn_until_ready(
         message = f"[错误代码 {err_code}] {diag_msg} (原始日志尾部: {tail[-1][-100:] if tail else '无'})"
     startup_done[0] = True
     if not keep_alive or not ok:
-        stop_process(process)
+        stop_wait = 2.0 if probe_mode else 8.0
+        try:
+            stop_process(process, wait_timeout=stop_wait)
+        except TypeError:
+            stop_process(process)
         process = None
     if track_pending:
         with lock:
@@ -1983,7 +2286,7 @@ def connection_ready_for_ui(state: dict[str, Any] | None = None) -> bool:
         and not current.get("is_connecting")
     )
 
-def compute_node_composite_score(node: dict[str, Any]) -> int:
+def compute_node_composite_score(node: dict[str, Any], purity_cache: dict[str, Any] | None = None) -> int:
     if not node:
         return 0
 
@@ -2028,7 +2331,7 @@ def compute_node_composite_score(node: dict[str, Any]) -> int:
     if purity_score_val is None:
         ip = str(node.get("ip") or node.get("remote_host") or "")
         if ip:
-            cache = load_purity_cache()
+            cache = purity_cache if purity_cache is not None else load_purity_cache()
             cached_entry = cache.get(ip)
             if isinstance(cached_entry, dict):
                 c_val = cached_entry.get("score")
@@ -2067,8 +2370,9 @@ def compute_node_composite_score(node: dict[str, Any]) -> int:
     return max(0, min(100, total))
 
 def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    purity_cache = load_purity_cache()
     for n in nodes:
-        n["composite_score"] = compute_node_composite_score(n)
+        n["composite_score"] = compute_node_composite_score(n, purity_cache=purity_cache)
 
     available_nodes = sorted(
         [n for n in nodes if n.get("probe_status") == "available" or n.get("active")],
@@ -2288,9 +2592,11 @@ def enforce_active_node_allowed_by_routing(ui_cfg: dict[str, Any], reason: str =
         return msg
 
 def reconnect_fixed_node_if_needed(ui_cfg: dict[str, Any]) -> bool:
-    global is_connecting
     if ui_cfg.get("routing_mode") != "fixed_ip" or active_openvpn_running():
         return False
+    with lock:
+        if is_connecting:
+            return False
     target_id = current_fixed_node_id(ui_cfg)
     if not target_id:
         return False
@@ -2299,16 +2605,12 @@ def reconnect_fixed_node_if_needed(ui_cfg: dict[str, Any]) -> bool:
         return False
 
     print(f"[维护线程] 固定 IP 模式下 OpenVPN 未运行，正在重新拉起同一节点: {target_id}", flush=True)
-    previous_connecting = is_connecting
-    is_connecting = False
     try:
         connect_node(target_id)
         return active_openvpn_running()
     except Exception as e:
         print(f"[维护线程] 重新拉起固定节点 {target_id} 失败: {e}", flush=True)
         return False
-    finally:
-        is_connecting = previous_connecting
 
 def probe_concurrency_limit() -> int:
     """Effective background-probe budget (connect_budget).
@@ -2389,75 +2691,280 @@ def test_config_path(node_id: str) -> Path:
     safe_id = safe_name(node_id)
     return CONFIG_DIR / f".test_{safe_id}_{uuid.uuid4().hex}.ovpn"
 
-def test_node_by_id(node_id: str) -> dict[str, Any]:
-    with lock:
-        nodes = read_nodes()
-        node = next((item for item in nodes if item.get("id") == node_id), None)
-        if not node:
-            raise ValueError(f"Node not found: {node_id}")
-        config_text = node.get("config_text") or ""
-        h = str(node.get("remote_host") or node.get("ip"))
-        p = parse_int(node.get("remote_port"))
-        fallback_ping = parse_int(node.get("ping"))
+def _apply_cached_ip_info(node: dict[str, Any]) -> bool:
+    ip = str(node.get("ip") or node.get("remote_host") or "").strip()
+    if not ip:
+        return False
+    try:
+        cache = vpn_utils.load_ip_cache()
+    except Exception:
+        return False
+    entry = cache.get(ip) if isinstance(cache, dict) else None
+    if not isinstance(entry, dict):
+        return False
+    if (
+        entry.get("classification_version") == vpn_utils.IP_CLASSIFICATION_VERSION
+        and time.time() - float(entry.get("cached_at", 0) or 0) < vpn_utils.IP_CACHE_TTL_SECONDS
+    ):
+        vpn_utils.apply_ip_cache_entry(node, entry)
+        return True
+    return False
+
+def _measure_ping_compat(host: str, port: int, fallback_ping: int, proto: str) -> int:
+    try:
+        return vpn_utils.ping_latency_ms(host, port, fallback_ping, proto=proto)
+    except TypeError:
+        return vpn_utils.ping_latency_ms(host, port, fallback_ping)
+
+def _probe_single_node_core(
+    n_info: dict[str, Any],
+    priority: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    node_id = str(n_info["id"])
+    config_text = n_info.get("config_text") or ""
+    h = str(n_info.get("remote_host") or n_info.get("ip") or "")
+    p = parse_int(n_info.get("remote_port"))
+    fallback_ping = parse_int(n_info.get("ping"))
+    proto = str(n_info.get("proto") or "")
+    if not proto and config_text:
+        _, _, proto = vpn_utils.parse_remote(config_text, h)
+    proto_lower = str(proto or "").lower()
+
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "id": node_id,
+            "cancelled": True,
+        }
 
     temp_path = test_config_path(node_id)
     try:
         CONFIG_DIR.mkdir(exist_ok=True, parents=True)
         temp_path.write_text(config_text, encoding="utf-8")
     except Exception as e:
-        raise RuntimeError(f"Failed to write temp config file: {e}")
+        return {
+            "id": node_id,
+            "latency_ms": 0,
+            "probe_status": "unavailable",
+            "probe_message": f"Failed to write configuration: {e}",
+            "probed_at": time.time(),
+        }
 
-    with probe_budget.acquire():
-        latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
+    latency = 0
+    ok = False
+    message = ""
+    try:
+        with probe_budget.acquire(priority=priority):
+            if cancel_event is not None and cancel_event.is_set():
+                return {"id": node_id, "cancelled": True}
 
-        idx = None
-        try:
-            idx = get_free_test_index()
-            ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=f"tun{idx}")
-        finally:
-            if idx is not None:
-                release_test_index(idx)
+            # Fast TCP pre-check: reject unreachable TCP ports without spawning OpenVPN.
+            upstream_ptype = vpn_utils.get_upstream_proxy()[0]
+            if "tcp" in proto_lower and not upstream_ptype and p > 0 and h:
+                tcp_ms = vpn_utils.tcp_latency_ms(h, p, vpn_utils.get_physical_interface(), timeout=2.0)
+                if tcp_ms <= 0:
+                    return {
+                        "id": node_id,
+                        "ip": n_info.get("ip") or h,
+                        "remote_host": h,
+                        "remote_port": p,
+                        "latency_ms": 0,
+                        "probe_status": "unavailable",
+                        "probe_message": "[错误代码 2004] [ERR_OVPN_NODE_UNREACHABLE] TCP 端口预检超时或连接被拒绝",
+                        "probed_at": time.time(),
+                    }
+                latency = tcp_ms
+                ping_done = threading.Event()
+                ping_done.set()
+                ping_box = [tcp_ms]
+            else:
+                ping_box = [0]
+                ping_done = threading.Event()
+                def _bg_ping() -> None:
+                    try:
+                        ping_box[0] = _measure_ping_compat(h, p, fallback_ping, proto_lower)
+                    except Exception:
+                        ping_box[0] = fallback_ping if fallback_ping > 0 else 0
+                    finally:
+                        ping_done.set()
+                threading.Thread(target=_bg_ping, daemon=True).start()
+
+            idx = None
             try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
+                idx = get_free_test_index()
+                ok, message, _ = run_openvpn_until_ready(
+                    str(temp_path),
+                    keep_alive=False,
+                    route_nopull=True,
+                    timeout=OPENVPN_PROBE_TIMEOUT_SECONDS,
+                    dev=f"tun{idx}",
+                    cancel_event=cancel_event,
+                )
+            finally:
+                if idx is not None:
+                    release_test_index(idx)
 
-    temp_node = {
+            if cancel_event is not None and cancel_event.is_set() and not ok:
+                return {"id": node_id, "cancelled": True}
+
+            if ok:
+                if not ping_done.is_set():
+                    ping_done.wait(timeout=0.5)
+                latency = ping_box[0] if ping_done.is_set() else (fallback_ping if fallback_ping > 0 else 0)
+            else:
+                latency = ping_box[0] if ping_done.is_set() else 0
+    finally:
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except Exception:
+            pass
+
+    result: dict[str, Any] = {
         "id": node_id,
-        "ip": h,
+        "ip": n_info.get("ip") or h,
         "remote_host": h,
         "remote_port": p,
-        "owner": "",
-        "asn": "",
-        "as_name": "",
-        "location": "",
-        "ip_type": "",
-        "quality": "",
+        "latency_ms": latency,
+        "probe_status": "available" if ok else "unavailable",
+        "probe_message": message,
+        "probed_at": time.time(),
     }
-    if ok:
-        vpn_utils.enrich_ip_info([temp_node])
+    return result
 
-    with lock:
-        nodes = read_nodes()
-        node = next((item for item in nodes if item.get("id") == node_id), None)
-        if node:
-            node["latency_ms"] = latency
-            node["probe_status"] = "available" if ok else "unavailable"
-            node["probe_message"] = message
-            node["probed_at"] = time.time()
-            if ok:
-                for field in IP_ENRICHMENT_FIELDS:
-                    value = temp_node.get(field)
-                    if value not in (None, ""):
-                        node[field] = value
-            
-            sorted_nodes = sort_all_nodes(nodes)
-            write_json(NODES_FILE, sorted_nodes)
-            res = next((item for item in sorted_nodes if item.get("id") == node_id), node)
-            return res
-        else:
+def _claim_probing_nodes(node_ids: list[str], owner: str) -> list[str]:
+    claimed: list[str] = []
+    with probing_nodes_lock:
+        for nid in node_ids:
+            if nid and nid not in probing_owners:
+                probing_owners[nid] = owner
+                probing_node_ids.add(nid)
+                claimed.append(nid)
+    return claimed
+
+def _release_probing_nodes(node_ids: list[str] | set[str], owner: str) -> None:
+    with probing_nodes_lock:
+        for nid in node_ids:
+            if probing_owners.get(nid) == owner:
+                probing_owners.pop(nid, None)
+                probing_node_ids.discard(nid)
+
+def test_node_by_id(node_id: str, priority: bool = False) -> dict[str, Any]:
+    owner = f"single-{uuid.uuid4().hex}"
+    if not _claim_probing_nodes([node_id], owner):
+        raise RuntimeError("该节点正在检测中，请勿重复点击")
+    try:
+        with lock:
+            nodes = read_nodes()
+            node = next((item for item in nodes if item.get("id") == node_id), None)
+            if not node:
+                raise ValueError(f"Node not found: {node_id}")
+            node_copy = dict(node)
+
+        res_data = _probe_single_node_core(node_copy, priority=priority)
+        ok = res_data.get("probe_status") == "available"
+        if ok:
+            cache_hit = _apply_cached_ip_info(res_data)
+            if not cache_hit:
+                ip_enrichment_wakeup.set()
+
+        with lock:
+            nodes = read_nodes()
+            node = next((item for item in nodes if item.get("id") == node_id), None)
+            if node:
+                is_live_active = bool(node.get("active")) or bool(
+                    active_openvpn_node_id and node_id == active_openvpn_node_id and active_openvpn_running()
+                )
+                if not is_live_active:
+                    node["latency_ms"] = res_data.get("latency_ms", 0)
+                    node["probe_status"] = res_data.get("probe_status", "unavailable")
+                    node["probe_message"] = res_data.get("probe_message", "")
+                    node["probed_at"] = res_data.get("probed_at", time.time())
+                if ok:
+                    for field in IP_ENRICHMENT_FIELDS:
+                        value = res_data.get(field)
+                        if value not in (None, ""):
+                            node[field] = value
+
+                sorted_nodes = sort_all_nodes(nodes)
+                write_json(NODES_FILE, sorted_nodes)
+                res = next((item for item in sorted_nodes if item.get("id") == node_id), node)
+                return res
             return {}
+    finally:
+        _release_probing_nodes([node_id], owner)
+
+def start_async_batch_test(node_ids: list[str]) -> dict[str, Any]:
+    global batch_test_thread
+    cleaned_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in node_ids:
+        nid = str(raw_id or "").strip()
+        if nid and nid not in seen:
+            seen.add(nid)
+            cleaned_ids.append(nid)
+    if not cleaned_ids:
+        raise ValueError("待检测节点列表不能为空")
+    if len(cleaned_ids) > BATCH_TEST_ASYNC_LIMIT:
+        raise ValueError(f"单次批量最多检测 {BATCH_TEST_ASYNC_LIMIT} 个节点")
+
+    with batch_test_lock:
+        if batch_test_thread is not None and batch_test_thread.is_alive():
+            raise RuntimeError("已有批量检测任务正在运行，请先停止或等待完成")
+        batch_test_cancel_event.clear()
+        batch_test_status.update({
+            "running": True,
+            "done": 0,
+            "total": len(cleaned_ids),
+            "message": f"正在并发检测 0 / {len(cleaned_ids)}...",
+        })
+
+        def _on_progress(done: int, total: int, _res: dict[str, Any]) -> None:
+            with batch_test_lock:
+                batch_test_status["done"] = done
+                batch_test_status["total"] = total
+                batch_test_status["message"] = f"正在并发检测 {done} / {total}..."
+
+        def _runner() -> None:
+            global batch_test_thread
+            try:
+                results = test_multiple_nodes(
+                    cleaned_ids,
+                    priority=True,
+                    cancel_event=batch_test_cancel_event,
+                    progress_callback=_on_progress,
+                )
+                done_cnt = len(results)
+                stopped = batch_test_cancel_event.is_set()
+                msg = f"{'已停止' if stopped else '完成'}，已测 {done_cnt}/{len(cleaned_ids)}"
+                with batch_test_lock:
+                    batch_test_status.update({
+                        "running": False,
+                        "done": done_cnt,
+                        "total": len(cleaned_ids),
+                        "message": msg,
+                    })
+            except Exception as exc:
+                with batch_test_lock:
+                    batch_test_status.update({
+                        "running": False,
+                        "message": f"批量检测异常: {exc}",
+                    })
+            finally:
+                with batch_test_lock:
+                    if batch_test_thread is threading.current_thread():
+                        batch_test_thread = None
+
+        batch_test_thread = threading.Thread(target=_runner, name="vpngate-async-batch-test", daemon=True)
+        batch_test_thread.start()
+        return dict(batch_test_status)
+
+def stop_async_batch_test() -> dict[str, Any]:
+    batch_test_cancel_event.set()
+    with batch_test_lock:
+        if batch_test_status.get("running"):
+            batch_test_status["message"] = "正在停止批量检测..."
+        return dict(batch_test_status)
 
 def is_systemic_probe_failure(message: Any) -> bool:
     normalized = str(message or "").lower()
@@ -2473,134 +2980,242 @@ def is_systemic_probe_failure(message: Any) -> bool:
         )
     )
 
-def test_multiple_nodes(node_ids: list[str], target_available: int | None = None) -> list[dict[str, Any]]:
-    with lock:
-        nodes = read_nodes()
-        to_test = [n for n in nodes if n.get("id") in node_ids]
-        
-    def test_worker(args: tuple[int, dict[str, Any]]) -> dict[str, Any]:
-        idx, n_info = args
-        node_id = n_info["id"]
-        config_text = n_info.get("config_text") or ""
-        h = str(n_info.get("remote_host") or n_info.get("ip"))
-        p = parse_int(n_info.get("remote_port"))
-        fallback_ping = parse_int(n_info.get("ping"))
-        
-        temp_path = test_config_path(node_id)
-        try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
-        except Exception as e:
-            return {
-                "id": node_id,
-                "latency_ms": 0,
-                "probe_status": "unavailable",
-                "probe_message": f"Failed to write configuration: {e}",
-                "probed_at": time.time(),
-            }
-            
-        with probe_budget.acquire():
-            latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
-            tun_idx = None
-            try:
-                tun_idx = get_free_test_index()
-                dev_name = f"tun{tun_idx}"
-                ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
-            finally:
-                if tun_idx is not None:
-                    release_test_index(tun_idx)
-                try:
-                    if temp_path.exists():
-                        temp_path.unlink()
-                except Exception:
-                    pass
-            
-        temp_node = {
-            "id": node_id,
-            "ip": n_info.get("ip") or h,
-            "remote_host": h,
-            "remote_port": p,
-            "latency_ms": latency,
-            "probe_status": "available" if ok else "unavailable",
-            "probe_message": message,
-            "probed_at": time.time(),
-        }
-        return temp_node
+def test_multiple_nodes(
+    node_ids: list[str],
+    target_available: int | None = None,
+    priority: bool = False,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[int, int, dict[str, Any]], None] | None = None,
+) -> list[dict[str, Any]]:
+    ordered_unique_ids: list[str] = []
+    seen_req_ids: set[str] = set()
+    for raw_id in node_ids:
+        sid = str(raw_id or "").strip()
+        if sid and sid not in seen_req_ids:
+            seen_req_ids.add(sid)
+            ordered_unique_ids.append(sid)
+    if not ordered_unique_ids:
+        return []
 
-    updated_nodes_map: dict[str, dict[str, Any]] = {}
-    available_count = 0
-    systemic_failure = ""
-    max_workers = min(NODE_PROBE_WORKERS, max(1, len(to_test)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for batch_start in range(0, len(to_test), max_workers):
-            if systemic_failure or (target_available is not None and available_count >= target_available):
-                break
+    owner = f"batch-{uuid.uuid4().hex}"
+    claimed_ids = _claim_probing_nodes(ordered_unique_ids, owner)
+    if not claimed_ids:
+        return []
+    still_owned: set[str] = set(claimed_ids)
+    def _release_from_batch(ids_to_free: list[str] | set[str]) -> None:
+        if not ids_to_free:
+            return
+        to_free = [nid for nid in ids_to_free if nid in still_owned]
+        if to_free:
+            _release_probing_nodes(to_free, owner)
+            still_owned.difference_update(to_free)
+    try:
+        with lock:
+            nodes = read_nodes()
+            nodes_by_id = {str(n.get("id") or ""): n for n in nodes if n.get("id")}
+            to_test = [
+                dict(nodes_by_id[nid])
+                for nid in claimed_ids
+                if nid in nodes_by_id and not nodes_by_id[nid].get("active")
+            ]
+        if not to_test:
+            return []
 
-            batch = to_test[batch_start : batch_start + max_workers]
-            batch_ids = {str(n.get("id") or "") for n in batch}
+        previous_states: dict[str, tuple[str, str, float]] = {}
+        for n in to_test:
+            raw_status = str(n.get("probe_status") or "not_checked").lower()
+            if raw_status == "testing":
+                previous_states[str(n["id"])] = ("not_checked", "", 0.0)
+            else:
+                previous_states[str(n["id"])] = (
+                    raw_status,
+                    str(n.get("probe_message") or ""),
+                    float(n.get("probed_at", 0) or 0),
+                )
+
+        def test_worker(n_info: dict[str, Any]) -> dict[str, Any]:
+            return _probe_single_node_core(n_info, priority=priority, cancel_event=cancel_event)
+
+        updated_nodes_map: dict[str, dict[str, Any]] = {}
+        cancelled_ids: set[str] = set()
+        available_count = 0
+        systemic_failure = ""
+        worker_cap = NODE_PROBE_WORKERS if target_available is not None else max(NODE_PROBE_WORKERS, probe_concurrency_limit())
+        max_workers = min(worker_cap, max(1, len(to_test)))
+
+        pending_queue = list(to_test)
+        in_flight: dict[concurrent.futures.Future[dict[str, Any]], str] = {}
+        total_targets = len(to_test)
+
+        def _is_live_active(item: dict[str, Any]) -> bool:
+            cid = str(item.get("id") or "")
+            return bool(item.get("active")) or bool(
+                active_openvpn_node_id and cid == active_openvpn_node_id and active_openvpn_running()
+            )
+
+        def _mark_testing_in_store(testing_ids: set[str]) -> None:
+            if not testing_ids:
+                return
             with lock:
                 current_nodes = read_nodes()
                 now = time.time()
                 for current in current_nodes:
-                    if current.get("id") in batch_ids and not current.get("active"):
+                    if current.get("id") in testing_ids and not _is_live_active(current):
                         current["probe_status"] = "testing"
                         current["probe_message"] = "正在检测节点连通性..."
                         current["probed_at"] = now
                 write_json(NODES_FILE, sort_all_nodes(current_nodes))
 
-            futures = {
-                executor.submit(test_worker, (batch_start + idx, node)): node["id"]
-                for idx, node in enumerate(batch)
-            }
-            for future in concurrent.futures.as_completed(futures):
-                nid = futures[future]
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    result = {
-                        "id": nid,
-                        "probe_status": "unavailable",
-                        "probe_message": f"Test exception: {exc}",
-                        "latency_ms": 0,
-                    }
-                updated_nodes_map[nid] = result
-                if result.get("probe_status") == "available":
-                    available_count += 1
-                if is_systemic_probe_failure(result.get("probe_message")):
-                    systemic_failure = str(result.get("probe_message") or "")
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                initial_batch: list[dict[str, Any]] = []
+                while pending_queue and len(initial_batch) < max_workers:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    initial_batch.append(pending_queue.pop(0))
+
+                _mark_testing_in_store({str(n["id"]) for n in initial_batch})
+                for node in initial_batch:
+                    in_flight[executor.submit(test_worker, node)] = str(node["id"])
+
+                stop_submitting = False
+                systemic_logged = False
+                while in_flight:
+                    done_set, _ = concurrent.futures.wait(
+                        list(in_flight.keys()),
+                        timeout=0.5,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    if not done_set:
+                        if cancel_event is not None and cancel_event.is_set():
+                            stop_submitting = True
+                        continue
+
+                    batch_finished: dict[str, dict[str, Any]] = {}
+                    for future in done_set:
+                        nid = in_flight.pop(future)
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            result = {
+                                "id": nid,
+                                "probe_status": "unavailable",
+                                "probe_message": f"Test exception: {exc}",
+                                "latency_ms": 0,
+                                "probed_at": time.time(),
+                            }
+                        if result.get("cancelled"):
+                            cancelled_ids.add(nid)
+                            continue
+                        batch_finished[nid] = result
+                        updated_nodes_map[nid] = result
+                        if result.get("probe_status") == "available":
+                            available_count += 1
+                        if is_systemic_probe_failure(result.get("probe_message")):
+                            systemic_failure = str(result.get("probe_message") or "")
+
+                    if (
+                        systemic_failure
+                        or (cancel_event is not None and cancel_event.is_set())
+                        or (target_available is not None and available_count >= target_available)
+                    ):
+                        stop_submitting = True
+
+                    next_batch: list[dict[str, Any]] = []
+                    if not stop_submitting:
+                        while pending_queue and (len(in_flight) + len(next_batch)) < max_workers:
+                            if (
+                                target_available is not None
+                                and (available_count + len(in_flight) + len(next_batch)) >= max(target_available, max_workers)
+                            ):
+                                break
+                            if (
+                                target_available is not None
+                                and available_count > 0
+                                and (available_count + len(in_flight) + len(next_batch)) >= target_available
+                            ):
+                                break
+                            next_batch.append(pending_queue.pop(0))
+
+                    if stop_submitting and pending_queue:
+                        unstarted_ids = [str(n["id"]) for n in pending_queue]
+                        pending_queue.clear()
+                        _release_from_batch(unstarted_ids)
+
+                    next_testing_ids = {str(n["id"]) for n in next_batch}
+                    if batch_finished or next_testing_ids or cancelled_ids:
+                        with lock:
+                            current_nodes = read_nodes()
+                            now = time.time()
+                            for current in current_nodes:
+                                cid = str(current.get("id") or "")
+                                if _is_live_active(current):
+                                    continue
+                                if cid in batch_finished:
+                                    current.update(batch_finished[cid])
+                                elif cid in cancelled_ids:
+                                    prev_s, prev_m, prev_t = previous_states.get(cid, ("not_checked", "", 0.0))
+                                    current["probe_status"] = prev_s
+                                    current["probe_message"] = prev_m
+                                    current["probed_at"] = prev_t
+                                elif cid in next_testing_ids:
+                                    current["probe_status"] = "testing"
+                                    current["probe_message"] = "正在检测节点连通性..."
+                                    current["probed_at"] = now
+                            write_json(NODES_FILE, sort_all_nodes(current_nodes))
+
+                    _release_from_batch(list(batch_finished.keys()) + list(cancelled_ids))
+                    cancelled_ids.clear()
+
+                    if progress_callback is not None:
+                        for finished_res in batch_finished.values():
+                            try:
+                                progress_callback(len(updated_nodes_map), total_targets, finished_res)
+                            except Exception:
+                                pass
+
+                    for node in next_batch:
+                        in_flight[executor.submit(test_worker, node)] = str(node["id"])
+
+                    if systemic_failure and not systemic_logged:
+                        systemic_logged = True
+                        message = f"检测到系统级 OpenVPN 故障，已停止剩余节点探测: {systemic_failure}"
+                        print(f"[节点检测] {message}", flush=True)
+                        log_to_json("ERROR", "VPN", message)
+                        set_state(last_check_message=message)
+        finally:
+            successful_nodes = [res for res in updated_nodes_map.values() if res.get("probe_status") == "available"]
+            if successful_nodes:
+                missing_enrichment = False
+                for res in successful_nodes:
+                    if not _apply_cached_ip_info(res):
+                        missing_enrichment = True
+                if missing_enrichment:
+                    ip_enrichment_wakeup.set()
+
+            if still_owned:
                 with lock:
                     current_nodes = read_nodes()
-                    for current in current_nodes:
-                        if current.get("id") == nid:
-                            current.update(result)
-                            break
-                    write_json(NODES_FILE, sort_all_nodes(current_nodes))
+                    dirty = False
+                    for n in current_nodes:
+                        nid = str(n.get("id") or "")
+                        if _is_live_active(n) or nid not in still_owned:
+                            continue
+                        if nid in updated_nodes_map:
+                            n.update(updated_nodes_map[nid])
+                            dirty = True
+                        elif nid in previous_states and n.get("probe_status") == "testing":
+                            prev_s, prev_m, prev_t = previous_states[nid]
+                            n["probe_status"] = prev_s
+                            n["probe_message"] = prev_m
+                            n["probed_at"] = prev_t
+                            dirty = True
+                    if dirty:
+                        write_json(NODES_FILE, sort_all_nodes(current_nodes))
 
-            if systemic_failure:
-                message = f"检测到系统级 OpenVPN 故障，已停止剩余节点探测: {systemic_failure}"
-                print(f"[节点检测] {message}", flush=True)
-                log_to_json("ERROR", "VPN", message)
-                set_state(last_check_message=message)
-                break
-                
-    # 批量查询并丰富可用节点的地理及 ISP 信息，防止并发时被定位 API 接口限流
-    successful_nodes = [res for res in updated_nodes_map.values() if res.get("probe_status") == "available"]
-    if successful_nodes:
-        try:
-            vpn_utils.enrich_ip_info(successful_nodes)
-        except Exception as ee:
-            print(f"[test_multiple_nodes] 批量富化 IP 失败: {ee}", flush=True)
-
-    with lock:
-        current_nodes = read_nodes()
-        for n in current_nodes:
-            nid = n.get("id")
-            if nid in updated_nodes_map:
-                n.update(updated_nodes_map[nid])
-        sorted_nodes = sort_all_nodes(current_nodes)
-        write_json(NODES_FILE, sorted_nodes)
-        
-    return list(updated_nodes_map.values())
+        return list(updated_nodes_map.values())
+    finally:
+        _release_from_batch(still_owned)
 
 def cancel_background_refill() -> None:
     background_refill_cancel_event.set()
@@ -2867,7 +3482,7 @@ def recover_after_manual_connect_failure(previous_node_id: str) -> None:
         auto_switch_node()
 
 def connect_node(node_id: str) -> str:
-    global active_openvpn_process, active_openvpn_node_id
+    global active_openvpn_process, active_openvpn_node_id, pending_connect_node_id
     global last_active_ping_time, last_active_latency
     global consecutive_proxy_failures, last_proxy_failure_node_id
     node_id = str(node_id or "").strip()
@@ -2875,6 +3490,8 @@ def connect_node(node_id: str) -> str:
         raise ValueError("Node id is required")
 
     token, cancel_event = begin_connection_attempt()
+    with lock:
+        pending_connect_node_id = node_id
     stopped_existing = False
     previous_node_id = ""
     try:
@@ -2889,8 +3506,10 @@ def connect_node(node_id: str) -> str:
         )
         log_to_json("INFO", "VPN", f"开始连接节点: {node_id}")
 
-        nodes = read_nodes()
-        node = next((item for item in nodes if item.get("id") == node_id), None)
+        with lock:
+            nodes = read_nodes()
+            found_node = next((item for item in nodes if item.get("id") == node_id), None)
+            node = dict(found_node) if found_node else None
         if not node:
             raise ValueError(f"Node not found: {node_id}")
 
@@ -2992,11 +3611,15 @@ def connect_node(node_id: str) -> str:
                     config_path.unlink()
             except Exception:
                 pass
-            node["probe_status"] = "unavailable"
-            node["probe_message"] = message
-            for item in nodes:
-                item["active"] = False
-            write_json(NODES_FILE, sort_all_nodes(nodes))
+            with lock:
+                current_nodes = read_nodes()
+                for item in current_nodes:
+                    item["active"] = False
+                    if item.get("id") == node_id:
+                        item["probe_status"] = "unavailable"
+                        item["probe_message"] = message
+                        item["probed_at"] = time.time()
+                write_json(NODES_FILE, sort_all_nodes(current_nodes))
             log_to_json("ERROR", "VPN", f"连接节点 {node_id} 失败: {message}")
             print(f"[连接核心失败] 无法与 VPN 节点 {node_id} 建立隧道连接！详情: {message}", flush=True)
             raise RuntimeError(message)
@@ -3037,7 +3660,10 @@ def connect_node(node_id: str) -> str:
             raise RuntimeError(f"VPN 隧道已建立但代理出口不可用{route_note}: {res.get('error', '未知错误')}")
 
         latest_ui_cfg = load_ui_config()
-        validate_node_allowed_by_routing(node, latest_ui_cfg)
+        with lock:
+            latest_nodes_snap = read_nodes()
+            latest_node = next((item for item in latest_nodes_snap if item.get("id") == node_id), None) or node
+        validate_node_allowed_by_routing(latest_node, latest_ui_cfg)
         latest_ui_cfg["connection_enabled"] = True
         if latest_ui_cfg.get("routing_mode") == "fixed_ip":
             latest_ui_cfg["fixed_node_id"] = node_id
@@ -3093,6 +3719,9 @@ def connect_node(node_id: str) -> str:
             set_state(is_connecting=False, pending_node_id="", last_check_message=f"连接失败: {exc}")
         raise
     finally:
+        with lock:
+            if pending_connect_node_id == node_id:
+                pending_connect_node_id = ""
         finish_connection_attempt(token, cancel_event)
         set_state(pending_node_id="")
 
@@ -3119,7 +3748,15 @@ def maintain_valid_nodes(force: bool = False) -> str:
             connection_enabled = ui_cfg.get("connection_enabled", True)
             if connection_enabled:
                 if routing_mode == "fixed_ip":
-                    reconnect_fixed_node_if_needed(ui_cfg)
+                    with lock:
+                        if not connection_attempt_lock.locked():
+                            is_connecting = False
+                    try:
+                        reconnect_fixed_node_if_needed(ui_cfg)
+                    finally:
+                        with lock:
+                            if not connection_attempt_lock.locked():
+                                is_connecting = True
                 else:
                     has_active_id = False
                     with lock:
@@ -3128,9 +3765,15 @@ def maintain_valid_nodes(force: bool = False) -> str:
                             stop_active_openvpn()
                     if has_active_id:
                         print("[维护线程] 检测到当前 OpenVPN 进程已意外退出，准备自动切换节点", flush=True)
-                        is_connecting = False
-                        auto_switch_node()
-                        is_connecting = True
+                        with lock:
+                            if not connection_attempt_lock.locked():
+                                is_connecting = False
+                        try:
+                            auto_switch_node()
+                        finally:
+                            with lock:
+                                if not connection_attempt_lock.locked():
+                                    is_connecting = True
 
         try:
             set_state(is_connecting=True, last_check_message="正在拉取最新的免费 VPN 节点列表...")
@@ -3147,67 +3790,34 @@ def maintain_valid_nodes(force: bool = False) -> str:
         if not candidates:
             return "没有拉取到新节点"
 
+        ui_cfg_merge = load_ui_config()
+        discovery_countries_merge = normalize_discovery_countries(ui_cfg_merge.get("discovery_countries"))
+        fav_ids_merge = set(ui_cfg_merge.get("favorite_node_ids") or [])
+        blacklist_merge = load_blacklist()
+        with probing_nodes_lock:
+            active_probing_snapshot = set(probing_node_ids)
         with lock:
             current_nodes = read_nodes()
-            current_by_id = {
-                str(n.get("id")): n
-                for n in current_nodes
-                if n.get("id")
-            }
-            active_node = None
-            if active_openvpn_node_id:
-                active_node = next((n for n in current_nodes if n.get("id") == active_openvpn_node_id), None)
-                
-            merged: list[dict[str, Any]] = []
-            seen_ids: set[str] = set()
-            
-            if active_node:
-                merged.append(active_node)
-                seen_ids.add(active_node["id"])
-                
-            for cand in candidates:
-                if cand["id"] not in seen_ids:
-                    previous = current_by_id.get(str(cand["id"]))
-                    if previous:
-                        prev_status = previous.get("probe_status")
-                        prev_probed = float(previous.get("probed_at", 0) or 0)
-                        for key in [
-                            "probe_status",
-                            "probe_message",
-                            "latency_ms",
-                            "probed_at",
-                            "owner",
-                            "asn",
-                            "as_name",
-                            "location",
-                            "ip_type",
-                            "quality",
-                            "is_proxy",
-                            "is_hosting",
-                            "is_mobile",
-                            "ip_type_reason",
-                        ]:
-                            if previous.get(key) not in (None, ""):
-                                cand[key] = previous.get(key)
-                        if prev_status == "available" and (time.time() - prev_probed > 600):
-                            cand["probe_status"] = "not_checked"
-                            cand["probe_message"] = "待复测（上次探测已超10分钟）"
-                    merged.append(cand)
-                    seen_ids.add(cand["id"])
-                    
-            if len(merged) > 1000:
-                merged = merged[:1000]
-                
-            for n in merged:
-                config_path = Path(n["config_file"])
-                if not config_path.exists():
-                    try:
-                        config_path.write_text(n["config_text"], encoding="utf-8")
-                    except Exception:
-                        pass
-                        
+            protected_ids = {pending_connect_node_id} if pending_connect_node_id else set()
+            merged, merge_stats = merge_nodes_pool(
+                current_nodes,
+                candidates,
+                active_node_id=active_openvpn_node_id,
+                discovery_countries=discovery_countries_merge,
+                favorite_ids=fav_ids_merge,
+                blacklist=blacklist_merge,
+                active_probing_ids=active_probing_snapshot,
+                protected_node_ids=protected_ids,
+            )
+            _sync_pool_config_files(merged)
             write_json(NODES_FILE, merged)
             ip_enrichment_wakeup.set()
+        if merge_stats["pruned_nodes"]:
+            _blacklist_entries_for_nodes(merge_stats["pruned_nodes"])
+        set_state(
+            last_pool_added_count=merge_stats["added"],
+            last_pool_pruned_count=merge_stats["pruned_unavailable"],
+        )
 
         initial_tested_ids: set[str] = set()
         fast_results: list[dict[str, Any]] = []
@@ -3261,7 +3871,9 @@ def maintain_valid_nodes(force: bool = False) -> str:
                     available_candidates = apply_routing_filters(available_candidates, ui_cfg)
 
                 if available_candidates:
-                    is_connecting = False
+                    with lock:
+                        if not connection_attempt_lock.locked():
+                            is_connecting = False
                     set_state(is_connecting=False, last_check_message="快速首连已找到可用节点，正在建立连接...")
                     auto_switch_node()
                     if active_openvpn_running():
@@ -3274,7 +3886,9 @@ def maintain_valid_nodes(force: bool = False) -> str:
                             valid_nodes=valid_nodes_count,
                         )
                         return message
-                    is_connecting = True
+                    with lock:
+                        if not connection_attempt_lock.locked():
+                            is_connecting = True
 
         tested_results: list[dict[str, Any]] = []
         if systemic_probe_failure:
@@ -3283,12 +3897,14 @@ def maintain_valid_nodes(force: bool = False) -> str:
             log_to_json("ERROR", "VPN", msg)
             set_state(last_check_message=msg)
         else:
-            # Test remaining non-active nodes from the list
+            # Test remaining non-active, non-fresh-available nodes from the pool
             with lock:
                 current_nodes = read_nodes()
                 to_test = [
                     n for n in current_nodes
-                    if not n.get("active") and n.get("id") not in initial_tested_ids
+                    if not n.get("active")
+                    and n.get("id") not in initial_tested_ids
+                    and n.get("probe_status") != "available"
                 ]
                 to_test = apply_routing_filters(to_test, ui_cfg, include_unknown_ip_type=True)
                 to_test.sort(key=probe_priority_key)
@@ -3300,42 +3916,44 @@ def maintain_valid_nodes(force: bool = False) -> str:
 
             set_state(is_connecting=True, last_check_message="正在并发检测所有节点可用性...")
             tested_results = test_multiple_nodes(to_test_ids, target_available=TARGET_VALID_NODES)
-        is_connecting = False
-        
         with lock:
+            if not connection_attempt_lock.locked():
+                is_connecting = False
             merged = read_nodes()
-            
-            # Identify available, unavailable, and active nodes
-            available_nodes = [n["id"] for n in merged if n.get("probe_status") == "available"]
-            unavailable_nodes = [n["id"] for n in merged if n.get("probe_status") == "unavailable"]
-            active_node = next((n["id"] for n in merged if n.get("active")), "无")
-            
-            status_report = (
-                f"周期节点检测完成。实时同步状态: 获取到候选节点共 {len(merged)} 个。 "
-                f"其中【可用节点】{len(available_nodes)} 个: {available_nodes[:15]}...; "
-                f"【不可用节点】{len(unavailable_nodes)} 个; "
-                f"当前【正在正常运行的活动连接节点】为: {active_node}。"
-            )
-            print(f"[周期检测] {status_report}", flush=True)
-            log_to_json("INFO", "Main", status_report)
-            
-            if active_node != "无" and not active_openvpn_running():
-                warn_msg = f"[诊断警告] 活动节点 {active_node} 被标记为活动状态，但 OpenVPN 进程实际并未正常运行！"
-                print(warn_msg, flush=True)
-                log_to_json("WARNING", "Main", warn_msg)
-            
-            if not active_openvpn_running():
-                ui_cfg = load_ui_config()
-                connection_enabled = ui_cfg.get("connection_enabled", True)
-                if connection_enabled:
-                    routing_mode = ui_cfg.get("routing_mode", "auto")
-                    
-                    if routing_mode != "fixed_ip":
-                        available_candidates = [n for n in merged if n.get("probe_status") == "available"]
-                        available_candidates = apply_routing_filters(available_candidates, ui_cfg)
-                        
-                        if available_candidates:
-                            auto_switch_node()
+        if not connection_attempt_lock.locked():
+            set_state(is_connecting=False)
+
+        # Identify available, unavailable, and active nodes outside global lock
+        available_nodes = [n["id"] for n in merged if n.get("probe_status") == "available"]
+        unavailable_nodes = [n["id"] for n in merged if n.get("probe_status") == "unavailable"]
+        active_node = next((n["id"] for n in merged if n.get("active")), "无")
+
+        status_report = (
+            f"周期节点检测完成。实时同步状态: 获取到候选节点共 {len(merged)} 个。 "
+            f"其中【可用节点】{len(available_nodes)} 个: {available_nodes[:15]}...; "
+            f"【不可用节点】{len(unavailable_nodes)} 个; "
+            f"当前【正在正常运行的活动连接节点】为: {active_node}。"
+        )
+        print(f"[周期检测] {status_report}", flush=True)
+        log_to_json("INFO", "Main", status_report)
+
+        if active_node != "无" and not active_openvpn_running():
+            warn_msg = f"[诊断警告] 活动节点 {active_node} 被标记为活动状态，但 OpenVPN 进程实际并未正常运行！"
+            print(warn_msg, flush=True)
+            log_to_json("WARNING", "Main", warn_msg)
+
+        if not active_openvpn_running():
+            ui_cfg = load_ui_config()
+            connection_enabled = ui_cfg.get("connection_enabled", True)
+            if connection_enabled:
+                routing_mode = ui_cfg.get("routing_mode", "auto")
+
+                if routing_mode != "fixed_ip":
+                    available_candidates = [n for n in merged if n.get("probe_status") == "available"]
+                    available_candidates = apply_routing_filters(available_candidates, ui_cfg)
+
+                    if available_candidates:
+                        auto_switch_node()
 
         # Background purity sweep: warm up scores for available nodes so
         # the panel shows them and purity-first failover never has to
@@ -3358,33 +3976,162 @@ def maintain_valid_nodes(force: bool = False) -> str:
     except Exception as e:
         raise e
     finally:
-        is_connecting = False
+        with lock:
+            if not connection_attempt_lock.locked():
+                is_connecting = False
         maintenance_lock.release()
 
 
+def incremental_fetch_nodes() -> str:
+    ensure_dirs()
+    if not maintenance_lock.acquire(blocking=False):
+        return "节点维护任务正在运行，跳过本次增量拉取"
+    try:
+        try:
+            candidates = fetch_candidates()
+        except Exception as exc:
+            vpn_utils.check_and_fix_dns()
+            diag_msg = str(exc)
+            if not any(token in diag_msg for token in ["[ERR_", "错误代码"]):
+                err_code, raw_diag = vpn_utils.diagnose_api_failure(API_URL)
+                diag_msg = f"[错误代码 {err_code}] 增量拉取节点失败: {exc} | 诊断结果: {raw_diag}"
+            set_state(last_fetch_at=time.time(), last_fetch_status="error", last_fetch_message=diag_msg)
+            return "没有拉取到新节点"
+
+        if not candidates:
+            return "没有拉取到新节点"
+
+        ui_cfg = load_ui_config()
+        discovery_countries = normalize_discovery_countries(ui_cfg.get("discovery_countries"))
+        fav_ids = set(ui_cfg.get("favorite_node_ids") or [])
+        blacklist = load_blacklist()
+        with probing_nodes_lock:
+            active_probing_snapshot = set(probing_node_ids)
+        with lock:
+            current_nodes = read_nodes()
+            protected_ids = {pending_connect_node_id} if pending_connect_node_id else set()
+            merged, merge_stats = merge_nodes_pool(
+                current_nodes,
+                candidates,
+                active_node_id=active_openvpn_node_id,
+                discovery_countries=discovery_countries,
+                favorite_ids=fav_ids,
+                blacklist=blacklist,
+                active_probing_ids=active_probing_snapshot,
+                protected_node_ids=protected_ids,
+            )
+            _sync_pool_config_files(merged)
+            write_json(NODES_FILE, merged)
+            ip_enrichment_wakeup.set()
+        if merge_stats["pruned_nodes"]:
+            _blacklist_entries_for_nodes(merge_stats["pruned_nodes"])
+
+        summary = (
+            f"增量拉取完成：新增 {merge_stats['added']} 个，"
+            f"更新 {merge_stats['updated']} 个，"
+            f"保留存量 {merge_stats['kept']} 个，"
+            f"剔除不可用 {merge_stats['pruned_unavailable']} 个（池总计 {len(merged)} 个）"
+        )
+        print(f"[增量拉取] {summary}", flush=True)
+        log_to_json("INFO", "Main", summary)
+        valid_nodes_count = len([n for n in merged if n.get("probe_status") == "available"])
+        routed_valid_count = len(apply_routing_filters([n for n in merged if n.get("probe_status") == "available"], ui_cfg))
+        set_state(
+            last_fetch_at=time.time(),
+            last_pool_added_count=merge_stats["added"],
+            last_pool_pruned_count=merge_stats["pruned_unavailable"],
+            valid_nodes=valid_nodes_count,
+        )
+
+        # Only probe newly fetched candidates when the routed pool is short on valid standby nodes.
+        if routed_valid_count < TARGET_VALID_NODES:
+            with lock:
+                latest_nodes = read_nodes()
+                to_probe = [
+                    n for n in latest_nodes
+                    if not n.get("active") and n.get("probe_status") == "not_checked"
+                ]
+                to_probe = apply_routing_filters(to_probe, ui_cfg, include_unknown_ip_type=True)
+                to_probe.sort(key=probe_priority_key)
+                probe_ids = [n["id"] for n in to_probe[:INITIAL_CONNECT_TEST_LIMIT] if n.get("id")]
+            if probe_ids:
+                needed = max(1, TARGET_VALID_NODES - routed_valid_count)
+                test_multiple_nodes(probe_ids, target_available=needed)
+
+        with lock:
+            connecting_now = is_connecting
+        if ui_cfg.get("connection_enabled", True) and not active_openvpn_running() and not connecting_now:
+            if ui_cfg.get("routing_mode", "auto") == "fixed_ip":
+                reconnect_fixed_node_if_needed(ui_cfg)
+            else:
+                auto_switch_node()
+        return summary
+    finally:
+        maintenance_lock.release()
+
 def collector_loop() -> None:
     global last_collector_heartbeat
+    next_check_at = 0.0
+    next_fetch_at = 0.0
     while True:
-        last_collector_heartbeat = time.time()
-        success = False
-        try:
-            print("[守护线程] 开始执行节点拉取与可用性检测周期任务...", flush=True)
-            log_to_json("INFO", "Main", "开始执行节点拉取与可用性检测周期任务...")
-            res = maintain_valid_nodes(force=False)
-            if "没有拉取到新节点" not in res:
-                success = True
-            log_to_json("INFO", "Main", f"周期同步与检测任务完成，结果: {res}")
-        except Exception as exc:
-            err_msg = f"周期节点同步任务执行异常: {exc}"
-            print(f"[错误] {err_msg}", flush=True)
-            log_to_json("ERROR", "Main", err_msg)
-            set_state(last_check_at=time.time(), last_check_message=f"check error: {exc}")
-            
-        if not active_openvpn_running() and not success:
-            sleep_time = 30
+        now = time.time()
+        last_collector_heartbeat = now
+        ui_cfg = load_ui_config()
+        auto_fetch_enabled, fetch_interval = effective_fetch_schedule(ui_cfg)
+        check_due = (next_check_at == 0.0) or (now >= next_check_at)
+        fetch_due = auto_fetch_enabled and (next_fetch_at > 0.0) and (now >= next_fetch_at)
+
+        if check_due:
+            success = False
+            try:
+                print("[守护线程] 开始执行节点拉取与可用性检测周期任务...", flush=True)
+                log_to_json("INFO", "Main", "开始执行节点拉取与可用性检测周期任务...")
+                res = maintain_valid_nodes(force=False)
+                if "没有拉取到新节点" not in res:
+                    success = True
+                log_to_json("INFO", "Main", f"周期同步与检测任务完成，结果: {res}")
+            except Exception as exc:
+                err_msg = f"周期节点同步任务执行异常: {exc}"
+                print(f"[错误] {err_msg}", flush=True)
+                log_to_json("ERROR", "Main", err_msg)
+                set_state(last_check_at=time.time(), last_check_message=f"check error: {exc}")
+            finally:
+                finished_at = time.time()
+                if not success and not active_openvpn_running():
+                    next_check_at = finished_at + 30.0
+                    next_fetch_at = finished_at + 30.0
+                else:
+                    next_check_at = finished_at + CHECK_INTERVAL_SECONDS
+                    next_fetch_at = finished_at + fetch_interval
+        elif fetch_due:
+            success = False
+            try:
+                res = incremental_fetch_nodes()
+                if "没有拉取到新节点" not in res:
+                    success = True
+            except Exception as exc:
+                err_msg = f"定期增量拉取任务执行异常: {exc}"
+                print(f"[增量拉取错误] {err_msg}", flush=True)
+                log_to_json("ERROR", "Main", err_msg)
+            finally:
+                finished_at = time.time()
+                if success:
+                    next_fetch_at = finished_at + fetch_interval
+                elif not active_openvpn_running():
+                    next_fetch_at = finished_at + 30.0
+                else:
+                    next_fetch_at = finished_at + min(float(fetch_interval), 120.0)
+
+        now_after = time.time()
+        if auto_fetch_enabled:
+            if next_fetch_at <= 0.0:
+                next_fetch_at = now_after + fetch_interval
+            elif next_fetch_at > now_after + fetch_interval:
+                next_fetch_at = now_after + fetch_interval
+            next_due = min(next_check_at, next_fetch_at)
         else:
-            sleep_time = CHECK_INTERVAL_SECONDS
-            
+            next_due = next_check_at
+        sleep_time = min(max(5.0, next_due - now_after), 30.0)
         time.sleep(sleep_time)
 
 LOGIN_HTML = r"""<!DOCTYPE html>
@@ -5262,6 +6009,7 @@ INDEX_HTML = r"""<!doctype html>
       </svg>
       收藏菜单
     </button>
+    <button id="btn_reset_filters" class="toolbar-btn" type="button" onclick="resetUiFilters()" title="清除所有本地页面筛选与排序并恢复默认" style="height: 42px; display: none; font-size: 13px;">重置筛选</button>
   </section>
   <div id="favorites_panel" style="display: none; background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: 16px; padding: 20px; margin-bottom: 20px; animation: modalFadeIn 0.25s ease-out;">
     <div style="display: flex; flex-direction: column; gap: 16px;">
@@ -5449,7 +6197,18 @@ INDEX_HTML = r"""<!doctype html>
               <input type="number" id="net_probe_concurrency" class="input-field" required min="1" max="10" placeholder="3" style="height: 38px; font-size: 13px;">
             </div>
           </div>
-          <div style="font-size: 11px; color: var(--text-tertiary); margin-bottom: 12px;">低配服务器（如 1G 内存）建议并发探测上限保持为 3 或更低</div>
+          <div style="font-size: 11px; color: var(--text-tertiary); margin-bottom: 10px;">低配服务器（如 1G 内存）建议并发探测上限保持为 3 或更低</div>
+
+          <div style="display: flex; gap: 12px; align-items: flex-end; margin-bottom: 12px;">
+            <label style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 10px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--input-bg); cursor: pointer; font-size: 13px; color: var(--text-primary);">
+              <input type="checkbox" id="net_auto_fetch_enabled" checked style="width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer;">
+              <span>定期增量拉取并剔除不可用</span>
+            </label>
+            <div style="width: 150px; flex-shrink: 0;">
+              <label class="form-label" for="net_fetch_interval_minutes" style="margin-bottom: 4px;">拉取间隔 (分钟)</label>
+              <input type="number" id="net_fetch_interval_minutes" class="input-field" required min="1" max="120" placeholder="10" style="height: 38px; font-size: 13px;">
+            </div>
+          </div>
 
           <label class="form-label">代理协议类型</label>
           <input type="hidden" id="net_proxy_mode" value="both">
@@ -5654,8 +6413,14 @@ let currentPageNodes = [];
 let selectedDiscoveryCountries = new Set();
 let discoveryCountriesInitialized = false;
 let discoveryCountriesDirty = false;
+let countryOverrideActive = false;
 let countryFilterSignature = "";
 let lastNodesSnapshotSignature = "";
+const UI_PREFS_STORAGE_KEY = "jdy_ui_prefs_v1";
+const VALID_STATUS_FILTERS = new Set(["all", "available", "not_checked", "testing", "unavailable"]);
+const VALID_IP_TYPE_FILTERS = new Set(["", "residential", "hosting"]);
+const VALID_SORT_FILTERS = new Set(["composite", "latency", "purity", "uptime"]);
+const VALID_LOG_FILTERS = new Set(["all", "proxy", "vpn", "system"]);
 
 const $=id=>document.getElementById(id);
 const esc=s=>String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]));
@@ -5882,8 +6647,131 @@ function nodeLatencyHtml(node) {
   return "-";
 }
 
+function readUiPrefs() {
+  try {
+    const raw = localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveUiPrefs() {
+  try {
+    const payload = {
+      status_filter: $("status_filter") ? $("status_filter").value : "all",
+      ip_type_filter: $("ip_type_filter") ? $("ip_type_filter").value : "",
+      sort_filter: $("sort_filter") ? $("sort_filter").value : "composite",
+      show_favorites_only: Boolean(showFavoritesOnly),
+      current_page: Math.max(1, parseInt(currentPage, 10) || 1),
+      log_filter: $("log_filter_select") ? $("log_filter_select").value : "all",
+      country_override: countryOverrideActive ? Array.from(selectedDiscoveryCountries).sort() : null,
+    };
+    localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(payload));
+  } catch (_) {
+  }
+}
+
+function restoreUiPrefs() {
+  const prefs = readUiPrefs();
+  const statusEl = $("status_filter");
+  if (statusEl) {
+    statusEl.value = VALID_STATUS_FILTERS.has(prefs.status_filter) ? prefs.status_filter : "all";
+  }
+  const ipTypeEl = $("ip_type_filter");
+  if (ipTypeEl) {
+    ipTypeEl.value = VALID_IP_TYPE_FILTERS.has(prefs.ip_type_filter) ? prefs.ip_type_filter : "";
+  }
+  const sortEl = $("sort_filter");
+  if (sortEl) {
+    sortEl.value = VALID_SORT_FILTERS.has(prefs.sort_filter) ? prefs.sort_filter : "composite";
+  }
+  const logEl = $("log_filter_select");
+  if (logEl) {
+    logEl.value = VALID_LOG_FILTERS.has(prefs.log_filter) ? prefs.log_filter : "all";
+  }
+  showFavoritesOnly = prefs.show_favorites_only === true;
+  const savedPage = parseInt(prefs.current_page, 10);
+  currentPage = (Number.isFinite(savedPage) && savedPage >= 1) ? savedPage : 1;
+  if (Array.isArray(prefs.country_override)) {
+    selectedDiscoveryCountries = new Set(
+      prefs.country_override
+        .map(code => String(code || "").trim().toUpperCase())
+        .filter(code => /^[A-Z]{2}$/.test(code))
+    );
+    countryOverrideActive = true;
+    discoveryCountriesDirty = true;
+    discoveryCountriesInitialized = true;
+  } else {
+    countryOverrideActive = false;
+    discoveryCountriesDirty = false;
+    const backendCountries = Array.isArray(state && state.discovery_countries) ? state.discovery_countries : [];
+    selectedDiscoveryCountries = new Set(
+      backendCountries
+        .map(code => String(code || "").trim().toUpperCase())
+        .filter(code => /^[A-Z]{2}$/.test(code))
+    );
+  }
+  updateCountryFilterLabel();
+  updateFavPanelUI();
+  updateResetFiltersButton();
+}
+
+function hasActiveUiFilters() {
+  const statusVal = $("status_filter") ? $("status_filter").value : "all";
+  const ipTypeVal = $("ip_type_filter") ? $("ip_type_filter").value : "";
+  const sortVal = $("sort_filter") ? $("sort_filter").value : "composite";
+  return (
+    statusVal !== "all"
+    || ipTypeVal !== ""
+    || sortVal !== "composite"
+    || Boolean(showFavoritesOnly)
+    || Boolean(countryOverrideActive)
+    || selectedDiscoveryCountries.size > 0
+  );
+}
+
+function updateResetFiltersButton() {
+  const btn = $("btn_reset_filters");
+  if (!btn) return;
+  btn.style.display = hasActiveUiFilters() ? "inline-flex" : "none";
+}
+
+function resetUiFilters() {
+  if ($("status_filter")) $("status_filter").value = "all";
+  if ($("ip_type_filter")) $("ip_type_filter").value = "";
+  if ($("sort_filter")) $("sort_filter").value = "composite";
+  showFavoritesOnly = false;
+  currentPage = 1;
+  const backendCountries = Array.isArray(state && state.discovery_countries) ? state.discovery_countries : [];
+  const hadCountryChange = selectedDiscoveryCountries.size > 0 || countryOverrideActive || backendCountries.length > 0;
+  if (hadCountryChange) {
+    selectedDiscoveryCountries.clear();
+    document.querySelectorAll(".country-option-input").forEach(input => { input.checked = false; });
+    updateCountryFilterLabel();
+    if (backendCountries.length > 0) {
+      countryOverrideActive = true;
+      discoveryCountriesDirty = true;
+      saveUiPrefs();
+      updateResetFiltersButton();
+      stableSortNodes();
+      render();
+      submitRefreshNodesRequest([]);
+      return;
+    }
+    countryOverrideActive = false;
+    discoveryCountriesDirty = false;
+  }
+  saveUiPrefs();
+  updateResetFiltersButton();
+  stableSortNodes();
+  render();
+}
+
 function syncDiscoveryCountriesFromState() {
-  if (discoveryCountriesInitialized && discoveryCountriesDirty) return;
+  if (countryOverrideActive || (discoveryCountriesInitialized && discoveryCountriesDirty)) return;
   const saved = Array.isArray(state.discovery_countries) ? state.discovery_countries : [];
   selectedDiscoveryCountries = new Set(
     saved
@@ -5974,8 +6862,10 @@ function toggleDiscoveryCountry(input) {
   if (!/^[A-Z]{2}$/.test(code)) return;
   if (input.checked) selectedDiscoveryCountries.add(code);
   else selectedDiscoveryCountries.delete(code);
+  countryOverrideActive = true;
   discoveryCountriesDirty = true;
   currentPage = 1;
+  saveUiPrefs();
   updateCountryFilterLabel();
   render();
 }
@@ -5983,17 +6873,17 @@ function toggleDiscoveryCountry(input) {
 function clearDiscoveryCountries(event) {
   if (event) event.stopPropagation();
   selectedDiscoveryCountries.clear();
+  countryOverrideActive = true;
   discoveryCountriesDirty = true;
   document.querySelectorAll(".country-option-input").forEach(input => {
     input.checked = false;
   });
   currentPage = 1;
+  saveUiPrefs();
   updateCountryFilterLabel();
   render();
-  // Persist the reset immediately: the selection IS the fetch filter, so
-  // clearing it without a refresh would leave the JP-only list in place.
-  const refreshBtn = $("refresh");
-  if (refreshBtn) refreshBtn.click();
+  // Persist the reset directly via API even if the refresh button is currently disabled.
+  submitRefreshNodesRequest([]);
 }
 
 function getFilteredNodes() {
@@ -6331,7 +7221,8 @@ function render(){
   // Render table rows
   let rowsHtml = "";
   if (currentPageNodes.length === 0) {
-    rowsHtml = `<tr><td colspan="10" style="text-align: center; color: var(--text-secondary); padding: 40px 0;">未找到符合过滤条件的备选节点。</td></tr>`;
+    const resetHint = hasActiveUiFilters() ? ` <button type="button" onclick="resetUiFilters()" style="margin-left:8px; background:transparent; border:1px solid var(--border-color); color:var(--primary-accent); border-radius:6px; padding:3px 10px; font-size:12px; cursor:pointer;">恢复默认筛选</button>` : "";
+    rowsHtml = `<tr><td colspan="10" style="text-align: center; color: var(--text-secondary); padding: 40px 0;">未找到符合过滤条件的备选节点。${resetHint}</td></tr>`;
   } else {
     rowsHtml = currentPageNodes.map(n=>{
       if (!n) return '';
@@ -6405,20 +7296,33 @@ function render(){
   $("btn_prev_page").disabled = currentPage === 1;
   $("btn_next_page").disabled = currentPage === totalPages;
   $("btn_last_page").disabled = currentPage === totalPages;
+
+  const batchBtn = $("btn_batch_test");
+  const batchStatusEl = $("batch_test_status");
+  if (state && state.batch_test_running) {
+    batchTesting = true;
+    if (batchBtn) batchBtn.textContent = "停止检测";
+    if (batchStatusEl && state.batch_test_message) batchStatusEl.textContent = state.batch_test_message;
+  } else if (batchTesting && !batchTestPollInterval) {
+    batchTesting = false;
+    if (batchBtn) batchBtn.textContent = "批量检测本页";
+  }
+  updateResetFiltersButton();
 }
 
 // Hook up page buttons events
-$("btn_first_page").onclick = () => { currentPage = 1; render(); };
-$("btn_prev_page").onclick = () => { if (currentPage > 1) { currentPage--; render(); } };
+$("btn_first_page").onclick = () => { currentPage = 1; saveUiPrefs(); render(); };
+$("btn_prev_page").onclick = () => { if (currentPage > 1) { currentPage--; saveUiPrefs(); render(); } };
 $("btn_next_page").onclick = () => {
   const shown = getFilteredNodes();
   const totalPages = Math.ceil(shown.length / pageSize) || 1;
-  if (currentPage < totalPages) { currentPage++; render(); }
+  if (currentPage < totalPages) { currentPage++; saveUiPrefs(); render(); }
 };
 $("btn_last_page").onclick = () => {
   const shown = getFilteredNodes();
   const totalPages = Math.ceil(shown.length / pageSize) || 1;
   currentPage = totalPages;
+  saveUiPrefs();
   render();
 };
 
@@ -6544,47 +7448,78 @@ async function batchPurityCurrentPage(){
 
 let batchTesting = false;
 let batchStopRequested = false;
-async function batchTestCurrentPage(){
+let batchTestPollInterval = null;
+let batchTestPollInFlight = false;
+
+function startBatchTestPolling() {
+  if (batchTestPollInterval) clearInterval(batchTestPollInterval);
+  batchTesting = true;
+  const btn = $("btn_batch_test");
+  if (btn) btn.textContent = "停止检测";
+  batchTestPollInterval = setInterval(async () => {
+    if (batchTestPollInFlight || !isPageVisible()) return;
+    batchTestPollInFlight = true;
+    try {
+      const data = await fetchNodesSnapshot();
+      applyNodesSnapshot(data);
+      const statusEl = $("batch_test_status");
+      if (statusEl && state.batch_test_message) {
+        statusEl.textContent = state.batch_test_message;
+      }
+      if (!state.batch_test_running) {
+        clearInterval(batchTestPollInterval);
+        batchTestPollInterval = null;
+        batchTesting = false;
+        batchStopRequested = false;
+        if (btn) btn.textContent = "批量检测本页";
+      }
+    } catch (pe) {
+      clearInterval(batchTestPollInterval);
+      batchTestPollInterval = null;
+      batchTesting = false;
+      batchStopRequested = false;
+      if (btn) btn.textContent = "批量检测本页";
+    } finally {
+      batchTestPollInFlight = false;
+    }
+  }, 800);
+}
+
+async function batchTestCurrentPage() {
   const btn = $("btn_batch_test");
   const statusEl = $("batch_test_status");
-  if (batchTesting) { batchStopRequested = true; if (statusEl) statusEl.textContent = "正在停止…"; return; }
+  if (batchTesting || (state && state.batch_test_running)) {
+    batchStopRequested = true;
+    if (statusEl) statusEl.textContent = "正在停止…";
+    try {
+      await fetchWithTimeout("./api/stop_test_nodes", { method: "POST" }, 10000);
+    } catch (_) {}
+    return;
+  }
   const targets = currentPageNodes.filter(n => n && !n.active && n.probe_status !== "available").map(n => n.id);
   if (!targets.length) { alert("本页没有待检测的节点（已连接或已是可用状态的不再测）。"); return; }
-  batchTesting = true; batchStopRequested = false;
-  if (btn) { btn.textContent = "停止检测"; }
-  let done = 0;
+  batchTesting = true;
+  batchStopRequested = false;
+  if (btn) btn.textContent = "停止检测";
+  if (statusEl) statusEl.textContent = `正在启动并发检测 0 / ${targets.length}…`;
   try {
-    for (let i = 0; i < targets.length; i += 5) {
-      if (batchStopRequested) break;
-      const chunk = targets.slice(i, i + 5);
-      chunk.forEach(id => testingNodeIds.add(id));
-      render();
-      if (statusEl) statusEl.textContent = `正在检测 ${done + 1}-${Math.min(done + chunk.length, targets.length)} / ${targets.length}…`;
-      const response = await fetchWithTimeout("./api/test_nodes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: chunk })
-      }, 120000);
-      const result = await readJsonResponse(response, "批量检测失败");
-      if (!result.ok) throw new Error(result.error || "批量检测失败");
-      (result.nodes || []).forEach(rn => {
-        const idx = nodes.findIndex(n => n && n.id === rn.id);
-        if (idx !== -1) nodes[idx] = Object.assign({}, nodes[idx], rn);
-      });
-      done += chunk.length;
-      chunk.forEach(id => testingNodeIds.delete(id));
-      if (statusEl) statusEl.textContent = `已测 ${done}/${targets.length}`;
-      render();
-    }
-    if (statusEl) statusEl.textContent = batchStopRequested ? `已停止，已测 ${done}/${targets.length}` : `完成，已测 ${done}/${targets.length}`;
+    const response = await fetchWithTimeout("./api/test_nodes_async", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: targets })
+    }, 15000);
+    const result = await readJsonResponse(response, "启动批量检测失败");
+    if (!result.ok) throw new Error(result.error || "启动批量检测失败");
+    if (statusEl && result.message) statusEl.textContent = result.message;
+    const snap = await fetchNodesSnapshot();
+    applyNodesSnapshot(snap);
+    startBatchTestPolling();
   } catch (e) {
-    alert("批量检测失败: " + (e.message || "未知错误"));
-    if (statusEl) statusEl.textContent = `失败，已测 ${done}/${targets.length}`;
-  } finally {
-    targets.forEach(id => testingNodeIds.delete(id));
-    batchTesting = false; batchStopRequested = false;
+    batchTesting = false;
+    batchStopRequested = false;
     if (btn) btn.textContent = "批量检测本页";
-    render();
+    alert("批量检测失败: " + (e.message || "未知错误"));
+    if (statusEl) statusEl.textContent = "启动失败";
   }
 }
 
@@ -6872,6 +7807,9 @@ async function load(){
   const d = await fetchNodesSnapshot();
   applyNodesSnapshot(d);
 
+  if (state.batch_test_running) {
+    startBatchTestPolling();
+  }
   if (state.maintenance_running) {
     startRefreshPolling();
   } else if (state.is_connecting) {
@@ -6892,19 +7830,21 @@ document.addEventListener("keydown", event => {
     if (wasOpen) $("country_filter_button").focus();
   }
 });
-$("ip_type_filter").onchange=()=>{ currentPage = 1; render(); };
-$("status_filter").onchange=()=>{ currentPage = 1; render(); };
-if ($("sort_filter")) $("sort_filter").onchange=()=>{ currentPage = 1; stableSortNodes(); render(); };
+$("ip_type_filter").onchange=()=>{ currentPage = 1; saveUiPrefs(); render(); };
+$("status_filter").onchange=()=>{ currentPage = 1; saveUiPrefs(); render(); };
+if ($("sort_filter")) $("sort_filter").onchange=()=>{ currentPage = 1; saveUiPrefs(); stableSortNodes(); render(); };
 
-$("refresh").onclick=async()=>{
-  refreshButtonBusy("正在启动更新...");
-  try{
-    const response = await fetchWithTimeout("./api/refresh_nodes",{
-      method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({
-        discovery_countries: Array.from(selectedDiscoveryCountries).sort()
-      })
+async function submitRefreshNodesRequest(countriesList) {
+  const wasBusy = Boolean(state && state.maintenance_running);
+  refreshButtonBusy(wasBusy ? "正在保存国家筛选..." : "正在启动更新...");
+  try {
+    const targetCountries = Array.isArray(countriesList)
+      ? countriesList
+      : Array.from(selectedDiscoveryCountries).sort();
+    const response = await fetchWithTimeout("./api/refresh_nodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ discovery_countries: targetCountries })
     }, 25000);
     const result = await readJsonResponse(response, "节点更新启动失败");
     if (!response.ok || !result.ok) {
@@ -6912,16 +7852,21 @@ $("refresh").onclick=async()=>{
     }
     state.discovery_countries = Array.isArray(result.discovery_countries)
       ? result.discovery_countries
-      : Array.from(selectedDiscoveryCountries);
+      : targetCountries;
+    countryOverrideActive = false;
     discoveryCountriesDirty = false;
+    saveUiPrefs();
     await load();
     startRefreshPolling();
-  }
-  catch(e){
-    refreshButtonIdle();
+  } catch (e) {
+    if (!state || !state.maintenance_running) {
+      refreshButtonIdle();
+    }
     alert("更新节点失败: " + (e.message || "未知错误"));
   }
-};
+}
+
+$("refresh").onclick = () => submitRefreshNodesRequest(Array.from(selectedDiscoveryCountries).sort());
 $("btn_test_proxy").onclick = async () => {
   const btn = $("btn_test_proxy");
   const badge = $("proxy_status_badge");
@@ -7025,8 +7970,17 @@ if (themeBtn && themeDropdown) {
 }
 
 window.addEventListener("storage", function(e) {
-  if (e.key === "jdy_theme") {
-    applyTheme(e.newValue || "auto");
+  if (e.key === "jdy_theme" || e.key === null) {
+    applyTheme(e.key === null ? (localStorage.getItem("jdy_theme") || "auto") : (e.newValue || "auto"));
+  }
+  if (e.key === UI_PREFS_STORAGE_KEY || e.key === null) {
+    restoreUiPrefs();
+    stableSortNodes();
+    updateCountryFilter();
+    render();
+    if ($("logs_modal") && $("logs_modal").style.display === "flex") {
+      filterAndRenderLogs(true);
+    }
   }
 });
 
@@ -7141,6 +8095,7 @@ let showFavoritesOnly = false;
 function toggleFavoritesView() {
   showFavoritesOnly = !showFavoritesOnly;
   currentPage = 1;
+  saveUiPrefs();
   render();
 }
 
@@ -7468,6 +8423,8 @@ function openNetworkModal() {
   if (state) {
     $("net_proxy_port").value = state.proxy_port || 7928;
     $("net_probe_concurrency").value = state.probe_concurrency || 3;
+    if ($("net_auto_fetch_enabled")) $("net_auto_fetch_enabled").checked = state.auto_fetch_enabled !== false;
+    if ($("net_fetch_interval_minutes")) $("net_fetch_interval_minutes").value = state.fetch_interval_minutes || 10;
     $("net_proxy_user").value = state.proxy_user || "";
     $("net_proxy_pass").value = "";
     selectOptionCard('proxy_mode', state.proxy_mode || "both");
@@ -7514,6 +8471,8 @@ async function saveNetwork(e) {
   
   const proxyPort = parseInt($("net_proxy_port").value, 10);
   const probeConcurrency = parseInt($("net_probe_concurrency").value, 10);
+  const autoFetchEnabled = $("net_auto_fetch_enabled") ? Boolean($("net_auto_fetch_enabled").checked) : true;
+  const fetchIntervalMinutes = $("net_fetch_interval_minutes") ? parseInt($("net_fetch_interval_minutes").value, 10) : 10;
   const proxyUser = ($("net_proxy_user").value || "").trim();
   const proxyPass = $("net_proxy_pass").value || "";
   const proxyMode = $("net_proxy_mode").value || "both";
@@ -7538,6 +8497,11 @@ async function saveNetwork(e) {
 
   if (isNaN(probeConcurrency) || probeConcurrency < 1 || probeConcurrency > 10) {
     showFormError("节点探测并发数必须在 1 至 10 之间");
+    return;
+  }
+
+  if (isNaN(fetchIntervalMinutes) || fetchIntervalMinutes < 1 || fetchIntervalMinutes > 120) {
+    showFormError("增量拉取间隔必须在 1 至 120 分钟之间");
     return;
   }
 
@@ -7581,6 +8545,8 @@ async function saveNetwork(e) {
       body: JSON.stringify({
         proxy_port: proxyPort,
         probe_concurrency: probeConcurrency,
+        auto_fetch_enabled: autoFetchEnabled,
+        fetch_interval_minutes: fetchIntervalMinutes,
         proxy_user: proxyUser,
         proxy_pass: proxyPass,
         proxy_mode: proxyMode,
@@ -7647,6 +8613,8 @@ async function logoutAdmin() {
   }
 }
 
+// 页面加载前同步恢复上次持久化筛选与视图配置
+restoreUiPrefs();
 // 页面加载时自动初始化数据
 load().catch(error => console.error("初始化节点数据失败", error));
 
@@ -7770,8 +8738,9 @@ async function loadLogs() {
   }
 }
 
-function filterAndRenderLogs() {
+function filterAndRenderLogs(skipSave) {
   const filterVal = $("log_filter_select").value;
+  if (!skipSave) saveUiPrefs();
   const term = $("log_terminal_container");
   if (!term) return;
   
@@ -8531,6 +9500,20 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         self.send_json({"ok": False, "error": "节点探测并发数必须是 1 至 10 之间的整数"}, HTTPStatus.BAD_REQUEST)
                         return
+                auto_fetch_raw = payload.get("auto_fetch_enabled")
+                auto_fetch_value: bool | None = None
+                if auto_fetch_raw is not None:
+                    auto_fetch_value = bool(auto_fetch_raw)
+                fetch_interval_raw = payload.get("fetch_interval_minutes")
+                fetch_interval_value: int | None = None
+                if fetch_interval_raw is not None:
+                    try:
+                        fetch_interval_value = int(fetch_interval_raw)
+                        if not (1 <= fetch_interval_value <= 120):
+                            raise ValueError()
+                    except (TypeError, ValueError):
+                        self.send_json({"ok": False, "error": "增量拉取间隔必须是 1 至 120 分钟之间的整数"}, HTTPStatus.BAD_REQUEST)
+                        return
                 new_proxy_user = str(payload.get("proxy_user") or "").strip()
                 new_proxy_pass = str(payload.get("proxy_pass") or "")
                 new_proxy_mode = normalize_proxy_mode(payload.get("proxy_mode"))
@@ -8576,6 +9559,10 @@ class Handler(BaseHTTPRequestHandler):
                 ui_cfg["routing_ip_type"] = routing_ip_type
                 if probe_concurrency_value is not None:
                     ui_cfg["probe_concurrency"] = probe_concurrency_value
+                if auto_fetch_value is not None:
+                    ui_cfg["auto_fetch_enabled"] = auto_fetch_value
+                if fetch_interval_value is not None:
+                    ui_cfg["fetch_interval_minutes"] = fetch_interval_value
                 old_proxy_user = str(ui_cfg.get("proxy_user") or "")
                 old_proxy_pass = str(ui_cfg.get("proxy_pass") or "")
                 old_proxy_mode = normalize_proxy_mode(ui_cfg.get("proxy_mode"))
@@ -8820,24 +9807,30 @@ class Handler(BaseHTTPRequestHandler):
                 if len(node_ids) > MANUAL_TEST_NODE_LIMIT:
                     self.send_json({"ok": False, "error": f"单次最多测试 {MANUAL_TEST_NODE_LIMIT} 个节点"}, HTTPStatus.BAD_REQUEST)
                     return
-                if not maintenance_lock.acquire(blocking=False):
-                    self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
+                tested_nodes = test_multiple_nodes(node_ids, priority=True)
+                self.send_json({"ok": True, "nodes": tested_nodes})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/test_nodes_async":
+            try:
+                payload = self.read_json_body(max_bytes=262144)
+                node_ids = payload.get("ids", [])
+                if not isinstance(node_ids, list):
+                    self.send_json({"ok": False, "error": "节点 ID 列表无效"}, HTTPStatus.BAD_REQUEST)
                     return
-                with lock:
-                    if is_connecting:
-                        maintenance_lock.release()
-                        self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
-                        return
-                    is_connecting = True
-                try:
-                    set_state(is_connecting=True, last_check_message="正在手动测试节点可用性...")
-                    tested_nodes = test_multiple_nodes(node_ids)
-                    self.send_json({"ok": True, "nodes": tested_nodes})
-                finally:
-                    with lock:
-                        is_connecting = False
-                    set_state(is_connecting=False)
-                    maintenance_lock.release()
+                status_info = start_async_batch_test(node_ids)
+                self.send_json({"ok": True, **status_info})
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except RuntimeError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/stop_test_nodes":
+            try:
+                self.read_request_body()
+                status_info = stop_async_batch_test()
+                self.send_json({"ok": True, **status_info})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/check_purity":
@@ -8941,28 +9934,15 @@ class Handler(BaseHTTPRequestHandler):
         elif effective_path == "/api/test_node":
             try:
                 payload = self.read_json_body()
-                node_id = str(payload.get("id") or "")
-                if not node_id.strip():
+                node_id = str(payload.get("id") or "").strip()
+                if not node_id:
                     self.send_json({"ok": False, "error": "节点 ID 不能为空"}, HTTPStatus.BAD_REQUEST)
                     return
-                if not maintenance_lock.acquire(blocking=False):
-                    self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
-                    return
-                with lock:
-                    if is_connecting:
-                        maintenance_lock.release()
-                        self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
-                        return
-                    is_connecting = True
-                try:
-                    set_state(is_connecting=True, last_check_message="正在手动测试节点可用性...")
-                    updated_node = test_node_by_id(node_id)
-                    self.send_json({"ok": True, "node": updated_node})
-                finally:
-                    with lock:
-                        is_connecting = False
-                    set_state(is_connecting=False)
-                    maintenance_lock.release()
+                updated_node = test_node_by_id(node_id, priority=True)
+                self.send_json({"ok": True, "node": updated_node})
+            except RuntimeError as exc:
+                status = HTTPStatus.CONFLICT if "正在检测中" in str(exc) else HTTPStatus.INTERNAL_SERVER_ERROR
+                self.send_json({"ok": False, "error": str(exc)}, status)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/test_proxy":

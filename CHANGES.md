@@ -145,3 +145,18 @@ v2.1.5 一致（原版 README 移至 `docs/UPSTREAM_README.md` 保存）。
     原值）后保存；原有按批切分与 NODE_PROBE_WORKERS 批次语义不变。
     版本号升至 1.0.4，新增 `ProbeBudgetTests` 共 4 个测试覆盖
     默认值、设置生效与越界回退、并发上限、优先插队与名额释放。
+
+## 2026-12-09
+
+17. **节点池增量扩充、失效条目彻底剔除、探测大幅提速与前端筛选配置持久化**（`vpngate_manager.py`、`vpn_utils.py`、`tests/test_manager_logic.py`）
+    1. **定期增量拉取加入节点池**：重构 `merge_nodes_pool` 增量合并引擎与双轨独立调度 `collector_loop`，拉取新候选时无损继承旧池健康节点并增量扩容，解耦节点可用性周期检测与增量拉取任务；后台设置弹窗支持自定义「定期增量拉取并剔除不可用」开关与拉取间隔（1~120分钟，存 `ui_auth.json`）；拉取失败时自适应 30 秒快速重试。
+    2. **去重合并后彻底剔除不可用节点**：合并节点池时自动剔除历史标记为 `unavailable` 的条目，对称过滤防止失效节点再次注入，并联动写入 `blacklist.json` 冷却池；同时自动清理磁盘 `configs/` 下已被剔除节点的残留孤儿 `.ovpn` 配置文件，保护当前连接 `active` 节点与正在建连的 `pending_connect_node_id`。
+    3. **检测操作全链路提速与异步批测**：
+       - 协议感知测速：TCP 节点直连 TCP 测速跳过无谓 ICMP ping 超时；探测前新增 2s 直连 TCP 快速预检，直接剔除离线/被阻断的 TCP 节点而无需启动 OpenVPN 进程（配置上游代理时自动绕过）；
+       - OpenVPN 探测轻量化：探测模式应用 `--route-delay 0`、`--connect-retry 1 1`、`--connect-timeout 5`、`--hand-window 8` 并捕获致命错误特征行提早终止，`stop_process` 超时收缩为 2 秒；
+       - 滑窗无阻塞流水线与异步批测：`test_multiple_nodes` 重构为基于 `ThreadPoolExecutor` 的滑窗流水线，单节点完成即时刷盘并由后续节点补位，消除批次间木桶效应；新增 `/api/test_nodes_async` 异步批测与停止接口，结合 `still_owned` 归属权追踪与活动节点防护杜绝并发覆盖；探测完成后仅查本地缓存，IP 地理富化改为后台异步触发。
+    4. **页面筛选与视图配置本地持久化**：
+       - 前端基于 `localStorage` 实现状态机（节点状态、IP类型、排序方式、收藏视图、分页页码、日志筛选），刷新页面零闪烁还原，彻底解决刷新恢复默认筛选的痛点；
+       - 严格枚举与白名单校验，脏数据自动安全回退；多标签页通过 `storage` 事件实时同态同步；
+       - 解耦本地国家覆盖（`countryOverrideActive`）与服务端国家，重构清除/重置逻辑直接提交异步请求，绕过按钮 `disabled` 导致的 `.click()` 静默失效，并在顶部及空状态表格原位提供一键「重置筛选」入口。
+    5. **单测覆盖与零缺陷验收**：新增 `IncrementalPoolProbeAndPrefsTests` 测试套件，全仓库单元测试增至 97 项，Node.js VM 自动化模拟真实 DOM 持久化、跨标签与脏值回退实测全部通过。

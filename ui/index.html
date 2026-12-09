@@ -1506,7 +1506,7 @@
       <option value="purity">IP纯净度最高</option>
       <option value="uptime">连续在线最久</option>
     </select>
-    <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestCurrentPage()" style="height: 42px;">批量检测本页</button>
+    <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestAll()" style="height: 42px;">全部检测</button>
     <span id="batch_test_status" style="font-size: 13px; color: var(--text-secondary); align-self: center;"></span>
     <button id="btn_batch_purity" class="toolbar-btn" type="button" onclick="batchPurityCurrentPage()" style="height: 42px; gap: 6px;">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -2887,7 +2887,7 @@ function render(){
     if (batchStatusEl && state.batch_test_message) batchStatusEl.textContent = state.batch_test_message;
   } else if (batchTesting && !batchTestPollInterval) {
     batchTesting = false;
-    if (batchBtn) batchBtn.textContent = "批量检测本页";
+    if (batchBtn) batchBtn.textContent = "全部检测";
   }
   updateResetFiltersButton();
 }
@@ -3053,21 +3053,21 @@ function startBatchTestPolling() {
         batchTestPollInterval = null;
         batchTesting = false;
         batchStopRequested = false;
-        if (btn) btn.textContent = "批量检测本页";
+        if (btn) btn.textContent = "全部检测";
       }
     } catch (pe) {
       clearInterval(batchTestPollInterval);
       batchTestPollInterval = null;
       batchTesting = false;
       batchStopRequested = false;
-      if (btn) btn.textContent = "批量检测本页";
+      if (btn) btn.textContent = "全部检测";
     } finally {
       batchTestPollInFlight = false;
     }
   }, 800);
 }
 
-async function batchTestCurrentPage() {
+async function batchTestAll() {
   const btn = $("btn_batch_test");
   const statusEl = $("batch_test_status");
   if (batchTesting || (state && state.batch_test_running)) {
@@ -3078,8 +3078,9 @@ async function batchTestCurrentPage() {
     } catch (_) {}
     return;
   }
-  const targets = currentPageNodes.filter(n => n && !n.active && n.probe_status !== "available").map(n => n.id);
-  if (!targets.length) { alert("本页没有待检测的节点（已连接或已是可用状态的不再测）。"); return; }
+  const allCandidates = (typeof getFilteredNodes === "function" ? getFilteredNodes() : nodes) || nodes;
+  const targets = allCandidates.filter(n => n && !n.active && n.probe_status !== "available").map(n => n.id);
+  if (!targets.length) { alert("没有待检测的节点（已连接或已是可用状态的无需重复测）。"); return; }
   batchTesting = true;
   batchStopRequested = false;
   if (btn) btn.textContent = "停止检测";
@@ -3099,11 +3100,13 @@ async function batchTestCurrentPage() {
   } catch (e) {
     batchTesting = false;
     batchStopRequested = false;
-    if (btn) btn.textContent = "批量检测本页";
+    if (btn) btn.textContent = "全部检测";
     alert("批量检测失败: " + (e.message || "未知错误"));
     if (statusEl) statusEl.textContent = "启动失败";
   }
 }
+
+function batchTestCurrentPage() { return batchTestAll(); }
 
 function populateProxyAuthForm(){
   const u = $("proxy_auth_user");

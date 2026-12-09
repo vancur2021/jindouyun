@@ -525,6 +525,98 @@
       color: var(--text-primary);
     }
 
+    .dispatch-btn {
+      height: 42px;
+      padding: 0 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      user-select: none;
+    }
+    .dispatch-btn.active {
+      background: rgba(16, 185, 129, 0.15) !important;
+      border: 1px solid rgba(16, 185, 129, 0.4) !important;
+      color: var(--success) !important;
+      box-shadow: 0 0 14px rgba(16, 185, 129, 0.2);
+    }
+    .dispatch-btn.manual {
+      background: var(--bg-surface-subtle) !important;
+      border: 1px solid var(--border-color) !important;
+      color: var(--text-secondary) !important;
+    }
+    .dispatch-btn:hover {
+      transform: translateY(-1px);
+      filter: brightness(1.08);
+    }
+
+    .auto-detect-capsule {
+      height: 42px;
+      padding: 0 14px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      user-select: none;
+      background: rgba(0, 113, 227, 0.08);
+      border: 1px solid rgba(0, 113, 227, 0.25);
+      color: var(--primary);
+    }
+    .auto-detect-capsule:hover {
+      background: rgba(0, 113, 227, 0.14);
+      border-color: rgba(0, 113, 227, 0.4);
+      transform: translateY(-1px);
+    }
+    .auto-detect-capsule.paused {
+      background: var(--bg-surface-subtle);
+      border-color: var(--border-color);
+      color: var(--text-tertiary);
+    }
+    .auto-detect-capsule.detecting {
+      background: rgba(16, 185, 129, 0.12);
+      border-color: rgba(16, 185, 129, 0.35);
+      color: var(--success);
+    }
+
+    .toast-msg {
+      pointer-events: auto;
+      min-width: 260px;
+      max-width: 440px;
+      padding: 12px 18px;
+      border-radius: 12px;
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      border: 1px solid var(--border-color);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+      font-size: 13px;
+      line-height: 1.45;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      animation: toastSlideIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+      transition: all 0.3s ease;
+    }
+    .toast-msg.success {
+      border-color: rgba(16, 185, 129, 0.4);
+      background: rgba(16, 185, 129, 0.1);
+    }
+    .toast-msg.info {
+      border-color: rgba(0, 113, 227, 0.4);
+      background: rgba(0, 113, 227, 0.1);
+    }
+    @keyframes toastSlideIn {
+      from { transform: translateX(100%); opacity: 0; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+
     .country-filter {
       position: relative;
     }
@@ -1506,6 +1598,14 @@
       <option value="purity">IP纯净度最高</option>
       <option value="uptime">连续在线最久</option>
     </select>
+    <button id="btn_toggle_dispatch" class="dispatch-btn active" type="button" onclick="toggleDispatchMode()" title="点击在【自动调度】与【手动调度】之间切换">
+      <span id="dispatch_icon">🤖</span>
+      <span id="dispatch_label">自动调度: 已开启</span>
+    </button>
+    <div id="auto_detect_capsule" class="auto-detect-capsule" onclick="triggerAutoDetectNow()" title="自动定期检测筛选后的结果IP池并切至第1位；点击可立即触发检测">
+      <span class="badge-pulse" id="auto_detect_pulse" style="background: var(--primary); width: 8px; height: 8px;"></span>
+      <span id="auto_detect_label">⏱️ 03:00 后检测筛选池</span>
+    </div>
     <button id="btn_batch_test" class="toolbar-btn" type="button" onclick="batchTestAll()" style="height: 42px;">全部检测</button>
     <span id="batch_test_status" style="font-size: 13px; color: var(--text-secondary); align-self: center;"></span>
     <button id="btn_batch_purity" class="toolbar-btn" type="button" onclick="batchPurityCurrentPage()" style="height: 42px; gap: 6px;">
@@ -2460,6 +2560,8 @@ function toggleDiscoveryCountry(input) {
   saveUiPrefs();
   updateCountryFilterLabel();
   render();
+  syncFilterPoolToBackend();
+  triggerAutoDetectNow();
 }
 
 function clearDiscoveryCountries(event) {
@@ -3045,6 +3147,234 @@ async function batchPurityCurrentPage(){
   }
 }
 
+let autoDetectIntervalSec = 180;
+let autoDetectCountdown = autoDetectIntervalSec;
+let autoDetectTimer = null;
+let isAutoDetecting = false;
+
+function formatCountdown(sec) {
+  const m = Math.floor(Math.max(0, sec) / 60);
+  const s = Math.max(0, sec) % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function showToast(message, type = "info", duration = 4000) {
+  let container = $("toast_container");
+  if (!container) {
+    container = document.createElement("div");
+    container.id = "toast_container";
+    container.style.cssText = "position: fixed; top: 20px; right: 20px; z-index: 999999; display: flex; flex-direction: column; gap: 10px; pointer-events: none;";
+    document.body.appendChild(container);
+  }
+  const el = document.createElement("div");
+  el.className = `toast-msg ${type}`;
+  let icon = "ℹ️";
+  if (type === "success") icon = "✨";
+  if (type === "warning") icon = "⚠️";
+  if (type === "error") icon = "❌";
+  el.innerHTML = `<span style="font-size: 16px;">${icon}</span><span style="flex: 1;">${esc(message)}</span>`;
+  container.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transform = "translateX(50px)";
+    setTimeout(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 350);
+  }, duration);
+}
+
+function updateAutoDetectUI() {
+  const isAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
+  const btn = $("btn_toggle_dispatch");
+  const icon = $("dispatch_icon");
+  const lbl = $("dispatch_label");
+  const capsule = $("auto_detect_capsule");
+  const detectLabel = $("auto_detect_label");
+  const pulse = $("auto_detect_pulse");
+
+  if (btn) {
+    if (isAuto) {
+      btn.className = "dispatch-btn active";
+      if (icon) icon.textContent = "🤖";
+      if (lbl) lbl.textContent = "自动调度: 已开启";
+      btn.title = "自动调度已开启：系统将自动定期检测筛选池，并在检测（自动/手动）后自动切至排序第1位";
+    } else {
+      btn.className = "dispatch-btn manual";
+      if (icon) icon.textContent = "👤";
+      if (lbl) lbl.textContent = "手动调度: 固定节点";
+      btn.title = "手动调度已开启：手动选定节点，检测后不自动切换。点击可开启自动调度";
+    }
+  }
+
+  if (capsule && detectLabel && pulse) {
+    if (!isAuto) {
+      capsule.className = "auto-detect-capsule paused";
+      detectLabel.textContent = "⏸️ 自动检测已暂停 (手动模式)";
+      pulse.style.background = "var(--text-tertiary)";
+    } else if (batchTesting || (state && state.batch_test_running) || isAutoDetecting) {
+      capsule.className = "auto-detect-capsule detecting";
+      const done = state.batch_test_done || 0;
+      const total = state.batch_test_total || "...";
+      detectLabel.textContent = `🔄 正在检测筛选池 (${done}/${total})`;
+      pulse.style.background = "var(--success)";
+    } else {
+      capsule.className = "auto-detect-capsule";
+      detectLabel.textContent = `⏱️ ${formatCountdown(autoDetectCountdown)} 后检测筛选池`;
+      pulse.style.background = "var(--primary)";
+    }
+  }
+}
+
+async function runAutoDetectionForFilteredPool(silent = true) {
+  if (isAutoDetecting || batchTesting || (state && state.batch_test_running)) {
+    return;
+  }
+  const isAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
+  if (!isAuto) {
+    updateAutoDetectUI();
+    return;
+  }
+
+  const allCandidates = (typeof getFilteredNodes === "function" ? getFilteredNodes() : nodes) || nodes;
+  const nowTs = Date.now() / 1000;
+  const targets = allCandidates.filter(n => {
+    if (!n || n.active) return false;
+    if (n.probe_status !== "available") return true;
+    const probedAt = parseFloat(n.probed_at || 0);
+    return nowTs - probedAt > 300;
+  }).map(n => n.id);
+
+  const capsule = $("auto_detect_capsule");
+  const label = $("auto_detect_label");
+  const pulse = $("auto_detect_pulse");
+
+  if (!targets.length) {
+    if (label) label.textContent = "✅ 筛选池节点均健康可用";
+    if (pulse) pulse.style.background = "var(--success)";
+    if (!silent) {
+      showToast("当前筛选池中的所有节点均处于最新健康可用状态", "info");
+    }
+    setTimeout(() => {
+      autoDetectCountdown = autoDetectIntervalSec;
+      updateAutoDetectUI();
+    }, 4000);
+    return;
+  }
+
+  isAutoDetecting = true;
+  if (capsule) {
+    capsule.classList.add("detecting");
+    capsule.classList.remove("paused");
+  }
+  if (label) label.textContent = `🔄 正在自动检测筛选池 (0/${targets.length})...`;
+  if (pulse) pulse.style.background = "var(--warning)";
+
+  try {
+    const response = await fetchWithTimeout("./api/test_nodes_async", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: targets })
+    }, 15000);
+    const result = await readJsonResponse(response, "启动自动检测失败");
+    if (!result.ok) throw new Error(result.error || "启动自动检测失败");
+
+    const snap = await fetchNodesSnapshot();
+    applyNodesSnapshot(snap);
+    startBatchTestPolling();
+  } catch (e) {
+    isAutoDetecting = false;
+    if (label) label.textContent = `⚠️ 自动检测失败: ${e.message || "未知错误"}`;
+    setTimeout(() => {
+      autoDetectCountdown = autoDetectIntervalSec;
+      updateAutoDetectUI();
+    }, 5000);
+  }
+}
+
+function triggerAutoDetectNow() {
+  autoDetectCountdown = 0;
+  runAutoDetectionForFilteredPool(false);
+}
+
+function initAutoDetectTimer() {
+  if (autoDetectTimer) clearInterval(autoDetectTimer);
+  autoDetectTimer = setInterval(() => {
+    const isAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
+    if (!isAuto) {
+      updateAutoDetectUI();
+      return;
+    }
+    if (batchTesting || (state && state.batch_test_running) || isAutoDetecting) {
+      updateAutoDetectUI();
+      return;
+    }
+    autoDetectCountdown--;
+    if (autoDetectCountdown <= 0) {
+      autoDetectCountdown = autoDetectIntervalSec;
+      runAutoDetectionForFilteredPool(true);
+    } else {
+      updateAutoDetectUI();
+    }
+  }, 1000);
+}
+
+async function toggleDispatchMode() {
+  const currentAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
+  const nextMode = currentAuto ? "manual" : "auto";
+  const btn = $("btn_toggle_dispatch");
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await fetchWithTimeout("./api/update_routing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dispatch_mode: nextMode,
+        routing_mode: nextMode === "manual" ? "fixed_ip" : "auto",
+        force_country: state.force_country || "",
+        routing_ip_type: state.routing_ip_type || "all"
+      })
+    }, 15000);
+    const data = await readJsonResponse(res, "切换调度模式失败");
+    if (data.ok) {
+      state.dispatch_mode = nextMode;
+      state.is_auto_dispatch = (nextMode === "auto");
+      if (nextMode === "manual") {
+        state.routing_mode = "fixed_ip";
+      }
+      showToast(nextMode === "auto" ? "已开启【自动调度】：自动定期检测筛选池并自动切换第一位" : "已切换为【手动调度】：检测后保持当前节点不被替换", "success");
+      updateAutoDetectUI();
+      render();
+      if (nextMode === "auto") {
+        triggerAutoDetectNow();
+      }
+    } else {
+      alert("切换失败: " + (data.error || "未知错误"));
+    }
+  } catch (e) {
+    alert("切换失败: " + (e.message || "网络异常"));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function syncFilterPoolToBackend() {
+  const selectedIpType = $("ip_type_filter") ? $("ip_type_filter").value : "";
+  const countries = Array.from(selectedDiscoveryCountries || []);
+  try {
+    await fetchWithTimeout("./api/update_routing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dispatch_mode: state.dispatch_mode || "auto",
+        routing_mode: countries.length === 1 ? "fixed_region" : (state.routing_mode || "auto"),
+        force_country: countries.length === 1 ? countries[0] : "",
+        routing_ip_type: selectedIpType || "all",
+      })
+    }, 10000);
+  } catch (_) {}
+}
+
 let batchTesting = false;
 let batchStopRequested = false;
 let batchTestPollInterval = null;
@@ -3070,7 +3400,13 @@ function startBatchTestPolling() {
         batchTestPollInterval = null;
         batchTesting = false;
         batchStopRequested = false;
+        isAutoDetecting = false;
         if (btn) btn.textContent = "全部检测";
+        updateAutoDetectUI();
+        const isAuto = state.is_auto_dispatch ?? (state.dispatch_mode !== "manual" && state.routing_mode !== "fixed_ip");
+        if (isAuto && state.active_openvpn_node_id) {
+          showToast(`自动调度：检测完成，当前已自动接入排序第 1 位可用节点【${state.active_openvpn_node_id}】`, "success");
+        }
       }
     } catch (pe) {
       clearInterval(batchTestPollInterval);
@@ -3263,6 +3599,7 @@ function applyNodesSnapshot(data) {
   stableSortNodes();
   updateCountryFilter();
   render();
+  updateAutoDetectUI();
   return true;
 }
 
@@ -3417,6 +3754,8 @@ async function load(){
   } else if (state.is_connecting) {
     startConnectionPolling();
   }
+  initAutoDetectTimer();
+  updateAutoDetectUI();
 }
 $("country_filter_button").onclick = event => {
   event.stopPropagation();
@@ -3432,7 +3771,7 @@ document.addEventListener("keydown", event => {
     if (wasOpen) $("country_filter_button").focus();
   }
 });
-$("ip_type_filter").onchange=()=>{ currentPage = 1; saveUiPrefs(); render(); };
+$("ip_type_filter").onchange=()=>{ currentPage = 1; saveUiPrefs(); render(); syncFilterPoolToBackend(); triggerAutoDetectNow(); };
 $("status_filter").onchange=()=>{ currentPage = 1; saveUiPrefs(); render(); };
 if ($("sort_filter")) $("sort_filter").onchange=()=>{ currentPage = 1; saveUiPrefs(); stableSortNodes(); render(); };
 
@@ -4461,4 +4800,5 @@ function exportLogContent() {
   URL.revokeObjectURL(url);
 }
 </script>
+<div id="toast_container"></div>
 </body></html>

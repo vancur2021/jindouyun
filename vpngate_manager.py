@@ -26,6 +26,7 @@ from typing import Any, Callable
 import concurrent.futures
 import sys
 import uuid
+from vpn_core.storage.config import UserConfigManager
 
 class DualStackHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
@@ -362,7 +363,11 @@ def scamalytics_settings() -> dict:
     key = SCAMALYTICS_API_KEY
     host = SCAMALYTICS_API_HOST
     source = "env" if (user and key) else "none"
-    saved = read_json(SCAMALYTICS_CONFIG_FILE, {})
+    mgr = UserConfigManager(
+        data_dir=DATA_DIR,
+        scamalytics_file=SCAMALYTICS_CONFIG_FILE,
+    )
+    saved = mgr.load_scamalytics_config()
     if isinstance(saved, dict) and saved:
         panel_creds = bool(str(saved.get("user") or "").strip() or str(saved.get("key") or "").strip())
         user = str(saved.get("user") or user).strip()
@@ -640,111 +645,16 @@ def write_proxy_env_file(username: str, password: str, mode: str = "both") -> No
 
 def load_ui_config() -> dict[str, Any]:
     with lock:
-        auth_file = DATA_DIR / "ui_auth.json"
-        config = {
-            "username": "",
-            "secret_path": "EJsW2EeBo9lY",
-            "password": "",
-            "host": UI_HOST,
-            "port": UI_PORT,
-            "proxy_port": LOCAL_PROXY_PORT,
-            "routing_mode": "auto",
-            "force_country": "",
-            "routing_ip_type": "all",
-            "probe_concurrency": 3,
-            "connection_enabled": True,
-            "fixed_node_id": "",
-            "favorite_node_ids": [],
-            "fav_fail_fallback": False,
-            "discovery_countries": [],
-            "auto_check_enabled": True,
-            "check_interval_minutes": bounded_int(round(CHECK_INTERVAL_SECONDS / 60), 20, 1, 120),
-            "auto_fetch_enabled": True,
-            "fetch_interval_minutes": bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 60, 1, 120),
-            "proxy_user": "",
-            "proxy_pass": "",
-            "proxy_mode": "both",
-            "dispatch_mode": "auto",
-        }
-        updated = False
-        if auth_file.exists():
-            try:
-                auth_file.chmod(0o600)
-            except OSError:
-                pass
-            try:
-                data = json.loads(auth_file.read_text(encoding="utf-8"))
-                for key, val in data.items():
-                    config[key] = val
-                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "probe_concurrency", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "auto_check_enabled", "check_interval_minutes", "auto_fetch_enabled", "fetch_interval_minutes", "dispatch_mode"]:
-                    if key not in data:
-                        updated = True
-            except Exception:
-                pass
-        
-        if not config.get("username"):
-            config["username"] = generate_random_username()
-            updated = True
-            
-        if not config.get("password"):
-            config["password"] = generate_random_password()
-            updated = True
-
-        normalized_port = bounded_int(config.get("port"), UI_PORT, 1, 65535)
-        if normalized_port != config.get("port"):
-            config["port"] = normalized_port
-            updated = True
-
-        normalized_proxy_port = bounded_int(config.get("proxy_port"), LOCAL_PROXY_PORT, 1024, 65535)
-        if normalized_proxy_port == normalized_port:
-            fallback_proxy_port = LOCAL_PROXY_PORT if LOCAL_PROXY_PORT != normalized_port else 7928
-            if fallback_proxy_port == normalized_port:
-                fallback_proxy_port = 7929
-            normalized_proxy_port = fallback_proxy_port
-        if normalized_proxy_port != config.get("proxy_port"):
-            config["proxy_port"] = normalized_proxy_port
-            updated = True
-
-        normalized_probe_concurrency = bounded_int(config.get("probe_concurrency"), 3, 1, 10)
-        if normalized_probe_concurrency != config.get("probe_concurrency"):
-            config["probe_concurrency"] = normalized_probe_concurrency
-            updated = True
-
-        normalized_discovery_countries = normalize_discovery_countries(config.get("discovery_countries"))
-        if normalized_discovery_countries != config.get("discovery_countries"):
-            config["discovery_countries"] = normalized_discovery_countries
-            updated = True
-
-        normalized_auto_check = bool(config.get("auto_check_enabled", True))
-        if normalized_auto_check is not config.get("auto_check_enabled"):
-            config["auto_check_enabled"] = normalized_auto_check
-            updated = True
-
         default_check_mins = bounded_int(round(CHECK_INTERVAL_SECONDS / 60), 20, 1, 120)
-        normalized_check_mins = bounded_int(config.get("check_interval_minutes"), default_check_mins, 1, 120)
-        if normalized_check_mins != config.get("check_interval_minutes"):
-            config["check_interval_minutes"] = normalized_check_mins
-            updated = True
-
-        normalized_auto_fetch = bool(config.get("auto_fetch_enabled", True))
-        if normalized_auto_fetch is not config.get("auto_fetch_enabled"):
-            config["auto_fetch_enabled"] = normalized_auto_fetch
-            updated = True
-
         default_fetch_mins = bounded_int(round(FETCH_INTERVAL_SECONDS / 60), 60, 1, 120)
-        normalized_fetch_mins = bounded_int(config.get("fetch_interval_minutes"), default_fetch_mins, 1, 120)
-        if normalized_fetch_mins != config.get("fetch_interval_minutes"):
-            config["fetch_interval_minutes"] = normalized_fetch_mins
-            updated = True
-            
-        if not auth_file.exists() or updated:
-            try:
-                DATA_DIR.mkdir(exist_ok=True, parents=True)
-                write_json(auth_file, config)
-            except Exception:
-                pass
-                
-        return config
+        mgr = UserConfigManager(
+            data_dir=DATA_DIR,
+            ui_host=UI_HOST,
+            ui_port=UI_PORT,
+            local_proxy_port=LOCAL_PROXY_PORT,
+            auth_filename="ui_auth.json",
+        )
+        return mgr.load_ui_config(default_check_mins, default_fetch_mins)
 
 def normalize_dispatch_mode(value: Any, routing_mode: str = "auto") -> str:
     raw = str(value or "").strip().lower()
@@ -5260,12 +5170,13 @@ class Handler(BaseHTTPRequestHandler):
         elif effective_path == "/api/scamalytics_config":
             try:
                 payload = self.read_json_body()
+                mgr = UserConfigManager(
+                    data_dir=DATA_DIR,
+                    scamalytics_file=SCAMALYTICS_CONFIG_FILE,
+                )
                 if payload.get("clear"):
                     with lock:
-                        try:
-                            SCAMALYTICS_CONFIG_FILE.unlink()
-                        except OSError:
-                            pass
+                        mgr.clear_scamalytics_config()
                     self.send_json({"ok": True, "message": "已清除面板保存的 Scamalytics 配置，将回退到环境变量或兜底数据源。"})
                     return
                 new_user = str(payload.get("user") or "").strip()
@@ -5285,8 +5196,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "API 主机格式不正确，应为欢迎邮件示例里的接口主机，如 api13.scamalytics.com"}, HTTPStatus.BAD_REQUEST)
                     return
                 with lock:
-                    DATA_DIR.mkdir(exist_ok=True, parents=True)
-                    write_json(SCAMALYTICS_CONFIG_FILE, {"user": new_user, "key": new_key, "host": new_host})
+                    mgr.save_scamalytics_config({"user": new_user, "key": new_key, "host": new_host})
                 self.send_json({"ok": True, "message": "Scamalytics 配置已保存，立即生效，无需重启。"})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)

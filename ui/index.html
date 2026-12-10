@@ -2881,6 +2881,11 @@ function render(){
     ? `<span class="badge available" style="margin-left:6px; padding:2px 6px;" title="自动调度系统：检测（自动/手动）后自动切换可用节点的排序第一位">🤖 自动调度</span>`
     : `<span class="badge" style="margin-left:6px; padding:2px 6px; background: rgba(148, 163, 184, 0.15); color: var(--text-secondary);" title="手动调度系统：手动选定节点，检测后不自动切换">👤 手动调度</span>`;
   if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 调度模式：${dispatchBadge} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
+
+  const autoSwitch = $("switch_auto_dispatch");
+  if (autoSwitch) {
+    autoSwitch.checked = Boolean(isAuto);
+  }
   
   // Update proxy test status card based on background checks
   const pBadge = $("proxy_status_badge");

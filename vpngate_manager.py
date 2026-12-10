@@ -3443,8 +3443,8 @@ def auto_switch_node(attempt: int = 0) -> None:
     routing_mode = ui_cfg.get("routing_mode", "auto")
     target_country = ui_cfg.get("force_country", "")
 
-    if routing_mode == "fixed_ip" or not is_auto_dispatch(ui_cfg):
-        print("[自动切换] 当前处于手动调度/固定节点模式，不进行自动连接或切换。", flush=True)
+    if routing_mode == "fixed_ip":
+        print("[自动切换] 当前处于固定 IP 模式，不进行自动切换。", flush=True)
         return
 
     # Find the next best available node
